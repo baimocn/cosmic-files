@@ -535,10 +535,41 @@ impl Gvfs {
                                                         .ok().map(|info| info.boolean(gio::FILE_ATTRIBUTE_FILESYSTEM_REMOTE))
                                                         .unwrap_or(true);
                                                 }
+                                        // Fallback: if a local block volume (e.g. dirty NTFS) fails normal mount, try read-only mount via udisksctl
+                                        let mut ro_fallback_ok = false;
+                                        if let Err(ref err) = res {
+                                            let err_s = format!("{err}");
+                                            if err_s.contains("wrong fs type") || err_s.contains("dirty") {
+                                                if let Some(dev) = VolumeExt::identifier(&volume_for_callback, gio::VOLUME_IDENTIFIER_KIND_UNIX_DEVICE) {
+                                                    if let Ok(out) = std::process::Command::new("udisksctl")
+                                                        .args(["mount", "-b", dev.as_str(), "-o", "ro", "--no-user-interaction"])
+                                                        .output()
+                                                    {
+                                                        if out.status.success() {
+                                                            ro_fallback_ok = true;
+                                                            if let MounterItem::Gvfs(ref mut item) = updated_item {
+                                                                let stdout = String::from_utf8_lossy(&out.stdout);
+                                                                if let Some((_, rest)) = stdout.split_once(" at ") {
+                                                                    let p = rest.trim().trim_end_matches('.');
+                                                                    if !p.is_empty() {
+                                                                        item.path_opt = Some(PathBuf::from(p));
+                                                                        item.is_mounted = true;
+                                                                        item.is_remote = false;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
                                         let Some(event_tx) = event_tx.upgrade() else {
                                             return;
                                         };
-                                        event_tx.send(Event::MountResult(updated_item, match res {
+                                        event_tx.send(Event::MountResult(updated_item, if ro_fallback_ok {
+                                            _ = complete_tx.send(Ok(()));
+                                            Ok(true)
+                                        } else { match res {
                                             Ok(()) => {
                                                 _ = complete_tx.send(Ok(()));
                                                 Ok(true)
@@ -549,7 +580,7 @@ impl Gvfs {
                                                 Some(gio::IOErrorEnum::FailedHandled) => Ok(false),
                                                 _ => Err(format!("{err}"))
                                             }}
-                                        }));
+                                        }}));
                                     },
                                 );
                                 break;

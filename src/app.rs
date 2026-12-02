@@ -309,6 +309,12 @@ pub enum PreviewKind {
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ExtraNavPage {
+    AppManager,
+    StorageOverview,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum NavMenuAction {
     ClearRecents,
     EmptyTrash,
@@ -317,6 +323,7 @@ pub enum NavMenuAction {
     OpenInNewTab(segmented_button::Entity),
     OpenInNewWindow(segmented_button::Entity),
     Preview(segmented_button::Entity),
+    StorageAnalytics(segmented_button::Entity),
     RunContextAction(segmented_button::Entity, usize),
     RemoveFromSidebar(segmented_button::Entity),
     ChangeSidebarLabel(segmented_button::Entity),
@@ -334,6 +341,10 @@ impl MenuAction for NavMenuAction {
 #[derive(Clone, Debug)]
 pub enum Message {
     AddToSidebar(Option<Entity>),
+    OpenStorageOverview(Option<PathBuf>),
+    StoragePanel(crate::storage_panel::StorageMsg),
+    OpenAppManager,
+    AppManager(crate::app_manager::AppMgrMsg),
     AppTheme(AppTheme),
     CloseToast(widget::ToastId),
     Compress(Option<Entity>),
@@ -771,6 +782,9 @@ pub struct App {
     auto_scroll_speed: Option<i16>,
     file_dialog_opt: Option<Dialog<Message>>,
     clipboard_cache: ClipboardCache,
+    extra_page: Option<ExtraNavPage>,
+    storage_panel: crate::storage_panel::StoragePanelState,
+    app_manager: crate::app_manager::AppManagerState,
 }
 
 impl App {
@@ -1704,6 +1718,17 @@ impl App {
     }
 
     fn activate_nav_model_location(&mut self, location: &Location) {
+        if let Some(extra) = self.extra_page {
+            let id_opt = self.nav_model.iter().find(|&id| {
+                self.nav_model
+                    .data::<ExtraNavPage>(id)
+                    .is_some_and(|p| *p == extra)
+            });
+            if let Some(id) = id_opt {
+                self.nav_model.activate(id);
+                return;
+            }
+        }
         let nav_bar_id = self.nav_model.iter().find(|&id| {
             self.nav_model
                 .data::<Location>(id)
@@ -1760,6 +1785,16 @@ impl App {
                 .divider_above()
         });
 
+        nav_model = nav_model.insert(|b| {
+            b.text("应用与卸载".to_string())
+                .icon(icon::icon(
+                    icon::from_name("system-software-install-symbolic")
+                        .size(16)
+                        .handle(),
+                ))
+                .data(ExtraNavPage::AppManager)
+        });
+
         if !MOUNTERS.is_empty() {
             nav_model = nav_model.insert(|b| {
                 b.text(fl!("networks"))
@@ -1777,6 +1812,17 @@ impl App {
             });
         }
 
+        nav_model = nav_model.insert(|b| {
+            b.text("存储总览".to_string())
+                .icon(icon::icon(
+                    icon::from_name("utilities-system-monitor-symbolic")
+                        .size(16)
+                        .handle(),
+                ))
+                .data(ExtraNavPage::StorageOverview)
+                .divider_above()
+        });
+
         // Collect all mounter items
         let mut nav_items = Vec::new();
         for (key, items) in &self.mounter_items {
@@ -1785,7 +1831,7 @@ impl App {
         // Sort by name lexically
         nav_items.sort_by(|a, b| LANGUAGE_SORTER.compare(&a.1.name(), &b.1.name()));
         // Add items to nav model
-        for (i, (key, item)) in nav_items.into_iter().enumerate() {
+        for (_i, (key, item)) in nav_items.into_iter().enumerate() {
             nav_model = nav_model.insert(|mut b| {
                 b = b.text(item.name()).data(MounterData(key, item.clone()));
                 let uri = item.uri();
@@ -1803,9 +1849,6 @@ impl App {
                 }
                 if item.is_mounted() {
                     b = b.closable();
-                }
-                if i == 0 {
-                    b = b.divider_above();
                 }
                 b
             });
@@ -2435,6 +2478,9 @@ impl Application for App {
             auto_scroll_speed: None,
             file_dialog_opt: None,
             clipboard_cache: ClipboardCache::Empty,
+            extra_page: None,
+            storage_panel: crate::storage_panel::StoragePanelState::default(),
+            app_manager: crate::app_manager::AppManagerState::default(),
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             layer_sizes: FxHashMap::default(),
         };
@@ -2578,6 +2624,11 @@ impl Application for App {
             items.push(cosmic::widget::menu::Item::Divider);
             if matches!(location_opt, Some(Location::Path(..))) {
                 items.push(cosmic::widget::menu::Item::Button(
+                    "查看存储与扇形图".to_string(),
+                    None,
+                    NavMenuAction::StorageAnalytics(entity),
+                ));
+                items.push(cosmic::widget::menu::Item::Button(
                     fl!("show-details"),
                     None,
                     NavMenuAction::Preview(entity),
@@ -2630,6 +2681,13 @@ impl Application for App {
 
     fn on_nav_select(&mut self, entity: Entity) -> Task<Self::Message> {
         self.nav_model.activate(entity);
+        if let Some(&extra) = self.nav_model.data::<ExtraNavPage>(entity) {
+            return match extra {
+                ExtraNavPage::AppManager => self.update(Message::OpenAppManager),
+                ExtraNavPage::StorageOverview => self.update(Message::OpenStorageOverview(None)),
+            };
+        }
+        self.extra_page = None;
         if let Some(location) = self.nav_model.data::<Location>(entity) {
             let should_open = match location {
                 #[cfg(feature = "gvfs")]
@@ -4349,6 +4407,7 @@ impl Application for App {
                 return self.update_config();
             }
             Message::TabActivate(entity) => {
+                self.extra_page = None;
                 let mut tasks = vec![];
 
                 // Activate new tab
@@ -4992,6 +5051,67 @@ impl Application for App {
                     tab.edit_location = None;
                 }
             }
+            Message::OpenStorageOverview(target_opt) => {
+                self.extra_page = Some(ExtraNavPage::StorageOverview);
+                let id_opt = self.nav_model.iter().find(|&id| {
+                    self.nav_model
+                        .data::<ExtraNavPage>(id)
+                        .is_some_and(|p| *p == ExtraNavPage::StorageOverview)
+                });
+                if let Some(id) = id_opt {
+                    self.nav_model.activate(id);
+                }
+                return self
+                    .storage_panel
+                    .open(target_opt)
+                    .map(|m| cosmic::action::app(Message::StoragePanel(m)));
+            }
+            Message::StoragePanel(smsg) => {
+                let (task, open_path, back) = self.storage_panel.update(smsg);
+                if let Some(path) = open_path {
+                    self.extra_page = None;
+                    return self.update(Message::TabMessage(
+                        None,
+                        tab::Message::Location(Location::Path(path)),
+                    ));
+                }
+                if back {
+                    self.extra_page = None;
+                    let tab_entity = self.tab_model.active();
+                    if let Some(tab) = self.tab_model.data::<Tab>(tab_entity) {
+                        self.activate_nav_model_location(&tab.location.clone());
+                    }
+                    return Task::none();
+                }
+                return task.map(|m| cosmic::action::app(Message::StoragePanel(m)));
+            }
+            Message::OpenAppManager => {
+                self.extra_page = Some(ExtraNavPage::AppManager);
+                let id_opt = self.nav_model.iter().find(|&id| {
+                    self.nav_model
+                        .data::<ExtraNavPage>(id)
+                        .is_some_and(|p| *p == ExtraNavPage::AppManager)
+                });
+                if let Some(id) = id_opt {
+                    self.nav_model.activate(id);
+                }
+                return self
+                    .app_manager
+                    .ensure_loaded()
+                    .map(|m| cosmic::action::app(Message::AppManager(m)));
+            }
+            Message::AppManager(amsg) => {
+                let (task, back) = self.app_manager.update(amsg);
+                if back {
+                    self.extra_page = None;
+                    let tab_entity = self.tab_model.active();
+                    if let Some(tab) = self.tab_model.data::<Tab>(tab_entity) {
+                        self.activate_nav_model_location(&tab.location.clone());
+                    }
+                    return Task::none();
+                }
+                return task.map(|m| cosmic::action::app(Message::AppManager(m)));
+            }
             Message::NavMenuAction(action) => match action {
                 NavMenuAction::ClearRecents => match recently_used_xbel::clear_recently_used() {
                     Ok(()) => {}
@@ -5131,6 +5251,15 @@ impl Application for App {
                             }
                         }
                     }
+                }
+
+                NavMenuAction::StorageAnalytics(entity) => {
+                    let target = self
+                        .nav_model
+                        .data::<Location>(entity)
+                        .and_then(Location::path_opt)
+                        .cloned();
+                    return self.update(Message::OpenStorageOverview(target));
                 }
 
                 NavMenuAction::Preview(entity) => {
@@ -6492,19 +6621,27 @@ impl Application for App {
             );
         }
 
-        let entity = self.tab_model.active();
-        if let Some(tab) = self.tab_model.data::<Tab>(entity) {
-            let tab_view = tab
-                .view(
-                    &self.key_binds,
-                    &self.modifiers,
-                    self.clipboard_has_content(),
-                    &self.config.context_actions,
-                )
-                .map(move |message| Message::TabMessage(Some(entity), message));
-            tab_column = tab_column.push(tab_view);
+        if let Some(extra) = self.extra_page {
+            let extra_el: Element<'_, Self::Message> = match extra {
+                ExtraNavPage::StorageOverview => {
+                    self.storage_panel.view(Message::StoragePanel)
+                }
+                ExtraNavPage::AppManager => self.app_manager.view(Message::AppManager),
+            };
+            tab_column = tab_column.push(extra_el);
         } else {
-            //TODO
+            let entity = self.tab_model.active();
+            if let Some(tab) = self.tab_model.data::<Tab>(entity) {
+                let tab_view = tab
+                    .view(
+                        &self.key_binds,
+                        &self.modifiers,
+                        self.clipboard_has_content(),
+                        &self.config.context_actions,
+                    )
+                    .map(move |message| Message::TabMessage(Some(entity), message));
+                tab_column = tab_column.push(tab_view);
+            }
         }
 
         // The toaster is added on top of an empty element to ensure that it does not override context menus
