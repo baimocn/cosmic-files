@@ -5101,7 +5101,14 @@ impl Application for App {
                     .map(|m| cosmic::action::app(Message::AppManager(m)));
             }
             Message::AppManager(amsg) => {
-                let (task, back) = self.app_manager.update(amsg);
+                let (task, open_path, back) = self.app_manager.update(amsg);
+                if let Some(path) = open_path {
+                    self.extra_page = None;
+                    return self.update(Message::TabMessage(
+                        None,
+                        tab::Message::Location(Location::Path(path)),
+                    ));
+                }
                 if back {
                     self.extra_page = None;
                     let tab_entity = self.tab_model.active();
