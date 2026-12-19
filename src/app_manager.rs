@@ -20,6 +20,7 @@ pub enum AppSource {
     Flatpak,
     AppImage,
     Portable,
+    SystemOpt,
     PacmanPkg,
     LocalBin,
 }
@@ -31,6 +32,7 @@ impl AppSource {
             AppSource::Flatpak => "Flatpak",
             AppSource::AppImage => "AppImage",
             AppSource::Portable => "绿色版",
+            AppSource::SystemOpt => "系统第三方 (/opt)",
             AppSource::PacmanPkg => "系统包",
             AppSource::LocalBin => "本地工具",
         }
@@ -43,6 +45,7 @@ impl AppSource {
                 | AppSource::Flatpak
                 | AppSource::AppImage
                 | AppSource::Portable
+                | AppSource::SystemOpt
         )
     }
 }
@@ -50,6 +53,7 @@ impl AppSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppFilter {
     DesktopApps,
+    Updatable,
     PortableAndAppImage,
     Flatpak,
     SystemPkgs,
@@ -74,6 +78,7 @@ pub struct InstalledApp {
     pub install_dir: Option<PathBuf>,
     pub residual_dirs: Vec<PathBuf>,
     pub protected: bool,
+    pub update_hint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +93,7 @@ pub enum AppMgrMsg {
     CancelUninstall,
     ConfirmUninstall(String),
     UninstallInTerminal(String),
+    UpdateInTerminal(String),
     UninstallDone(String, Result<String, String>),
     OpenLocation(PathBuf),
     BackToFiles,
@@ -191,6 +197,16 @@ impl AppManagerState {
                 self.confirm_id = None;
                 (Task::none(), None, false)
             }
+            AppMgrMsg::UpdateInTerminal(id) => {
+                if let Some(app) = self.apps_list.iter().find(|a| a.id == id) {
+                    launch_terminal_update(app);
+                    self.status_banner = Some((
+                        false,
+                        format!("已在 COSMIC 终端打开「{}」的更新流程，完成后点右上角刷新即可", app.name),
+                    ));
+                }
+                (Task::none(), None, false)
+            }
             AppMgrMsg::ConfirmUninstall(id) => {
                 self.confirm_id = None;
                 let clean_res = self.clean_residual;
@@ -284,7 +300,9 @@ impl AppManagerState {
             }
         }
         let fallback = match source {
-            AppSource::DesktopPacman | AppSource::Flatpak => "application-x-executable-symbolic",
+            AppSource::DesktopPacman | AppSource::Flatpak | AppSource::SystemOpt => {
+                "application-x-executable-symbolic"
+            }
             AppSource::AppImage => "application-x-executable-symbolic",
             AppSource::Portable => "folder-symbolic",
             AppSource::PacmanPkg => "package-x-generic-symbolic",
@@ -302,10 +320,20 @@ impl AppManagerState {
             .iter()
             .filter(|a| a.source.is_desktop_app())
             .count();
+        let count_updatable = self
+            .apps_list
+            .iter()
+            .filter(|a| a.update_hint.is_some())
+            .count();
         let count_portable = self
             .apps_list
             .iter()
-            .filter(|a| matches!(a.source, AppSource::AppImage | AppSource::Portable))
+            .filter(|a| {
+                matches!(
+                    a.source,
+                    AppSource::AppImage | AppSource::Portable | AppSource::SystemOpt
+                )
+            })
             .count();
         let count_flatpak = self
             .apps_list
@@ -342,7 +370,11 @@ impl AppManagerState {
                 AppFilter::DesktopApps,
             ))
             .push(filter_btn(
-                format!("绿色版 / AppImage ({})", count_portable),
+                format!("可更新 ({})", count_updatable),
+                AppFilter::Updatable,
+            ))
+            .push(filter_btn(
+                format!("绿色版 / 第三方 ({})", count_portable),
                 AppFilter::PortableAndAppImage,
             ))
             .push(filter_btn(
@@ -393,9 +425,11 @@ impl AppManagerState {
             .filter(|a| {
                 let src_ok = match self.filter {
                     AppFilter::DesktopApps => a.source.is_desktop_app(),
-                    AppFilter::PortableAndAppImage => {
-                        matches!(a.source, AppSource::AppImage | AppSource::Portable)
-                    }
+                    AppFilter::Updatable => a.update_hint.is_some(),
+                    AppFilter::PortableAndAppImage => matches!(
+                        a.source,
+                        AppSource::AppImage | AppSource::Portable | AppSource::SystemOpt
+                    ),
                     AppFilter::Flatpak => a.source == AppSource::Flatpak,
                     AppFilter::SystemPkgs => a.source == AppSource::PacmanPkg,
                     AppFilter::LocalTools => a.source == AppSource::LocalBin,
@@ -433,6 +467,21 @@ impl AppManagerState {
                     );
                 }
 
+                if app.update_hint.is_some()
+                    && matches!(
+                        app.source,
+                        AppSource::DesktopPacman | AppSource::PacmanPkg | AppSource::Flatpak
+                    )
+                    && !confirming
+                    && !is_busy
+                {
+                    right_actions = right_actions.push(
+                        button::suggested("更新")
+                            .padding([5, 10])
+                            .on_press(map_msg(AppMgrMsg::UpdateInTerminal(app.id.clone()))),
+                    );
+                }
+
                 if app.protected {
                     right_actions = right_actions.push(
                         container(text::caption("系统保护"))
@@ -455,22 +504,25 @@ impl AppManagerState {
                     "未知体积".to_string()
                 };
 
+                let mut info_col = Column::new()
+                    .spacing(2)
+                    .width(Length::Fill)
+                    .push(text::body(&app.name))
+                    .push(text::caption(format!(
+                        "{} · {}",
+                        app.source.badge(),
+                        size_text
+                    )))
+                    .push(text::caption(&app.subtitle));
+                if let Some(ref hint) = app.update_hint {
+                    info_col = info_col.push(text::caption(format!("⬆ {}", hint)));
+                }
+
                 let top_row = Row::new()
                     .spacing(12)
                     .align_y(Alignment::Center)
                     .push(Self::render_app_icon(app.icon.as_deref(), app.source))
-                    .push(
-                        Column::new()
-                            .spacing(2)
-                            .width(Length::Fill)
-                            .push(text::body(&app.name))
-                            .push(text::caption(format!(
-                                "{} · {}",
-                                app.source.badge(),
-                                size_text
-                            )))
-                            .push(text::caption(&app.subtitle)),
-                    )
+                    .push(info_col)
                     .push(right_actions);
 
                 let mut card_col = Column::new().spacing(8).push(top_row);
@@ -481,8 +533,11 @@ impl AppManagerState {
                             format!("将通过授权执行 pacman -Rns 卸载软件包「{}」", app.id)
                         }
                         AppSource::Flatpak => format!("将卸载 Flatpak 应用「{}」", app.id),
+                        AppSource::SystemOpt => {
+                            format!("位于系统目录 {}，需通过管理员权限移除（建议用「终端卸载」确认）", app.id)
+                        }
                         AppSource::AppImage | AppSource::Portable | AppSource::LocalBin => {
-                            format!("将把程序本体与快捷方式安全移入回收站（可还原）")
+                            "将把程序本体与快捷方式安全移入回收站（可还原）".to_string()
                         }
                     };
                     let mut confirm_box = Column::new()
@@ -512,7 +567,10 @@ impl AppManagerState {
                             .padding([5, 12])
                             .on_press(map_msg(AppMgrMsg::ConfirmUninstall(app.id.clone()))),
                     );
-                    if matches!(app.source, AppSource::DesktopPacman | AppSource::PacmanPkg) {
+                    if matches!(
+                        app.source,
+                        AppSource::DesktopPacman | AppSource::PacmanPkg | AppSource::SystemOpt
+                    ) {
                         btn_row = btn_row.push(
                             button::standard("终端卸载")
                                 .padding([5, 10])
@@ -866,7 +924,70 @@ fn query_pacman_owners(paths: &[PathBuf]) -> HashMap<PathBuf, String> {
     map
 }
 
+/// Query pending pacman updates (`pacman -Qu`) without network blocking.
+fn query_pacman_updates() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Ok(out) = Command::new("pacman")
+        .env("LC_ALL", "C")
+        .args(["-Qu"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            // Format: `pkg old -> new` or `pkg old -> new [ignored]`
+            let ignored = line.contains("[ignored]");
+            let clean = line.replace("[ignored]", "");
+            let parts: Vec<&str> = clean.split_whitespace().collect();
+            if parts.len() >= 4 && parts[2] == "->" {
+                let pkg = parts[0].to_string();
+                let new_ver = parts[3];
+                let hint = if ignored {
+                    format!("已被 IgnorePkg 锁定 → {}", new_ver)
+                } else {
+                    format!("可更新 → {}", new_ver)
+                };
+                map.insert(pkg, hint);
+            }
+        }
+    }
+    map
+}
+
+/// Query pending Flatpak app updates (bounded timeout so UI never hangs offline).
+fn query_flatpak_updates() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Ok(out) = Command::new("timeout")
+        .env("LC_ALL", "C")
+        .args([
+            "4",
+            "flatpak",
+            "remote-ls",
+            "--updates",
+            "--app",
+            "--columns=application,version",
+        ])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if !parts.is_empty() {
+                let id = parts[0].trim();
+                let ver = parts.get(1).map(|s| s.trim()).unwrap_or("");
+                if !id.is_empty() {
+                    let hint = if ver.is_empty() {
+                        "有可用 Flatpak 更新".to_string()
+                    } else {
+                        format!("可更新 → {}", ver)
+                    };
+                    map.insert(id.to_string(), hint);
+                }
+            }
+        }
+    }
+    map
+}
+
 fn scan_pacman_apps(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
+    let updates = query_pacman_updates();
     // Collect candidate paths for ownership check: both /usr/share/applications/*.desktop and exec binaries under /usr or /opt
     let mut query_paths: Vec<PathBuf> = Vec::new();
     for d in desktops {
@@ -924,6 +1045,7 @@ fn scan_pacman_apps(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
 
     let flush = |apps: &mut Vec<InstalledApp>, name: &mut String, desc: &mut String, size: &mut u64| {
         if !name.is_empty() {
+            let update_hint = updates.get(name.as_str()).cloned();
             if let Some(meta) = pkg_to_desktop.get(name.as_str()) {
                 let res_dirs = detect_residual_dirs(&meta.name, name);
                 apps.push(InstalledApp {
@@ -937,6 +1059,7 @@ fn scan_pacman_apps(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                     install_dir: None,
                     residual_dirs: res_dirs,
                     protected: is_protected_pkg(name),
+                    update_hint,
                 });
             } else if explicit_pkgs.contains(name.as_str()) {
                 apps.push(InstalledApp {
@@ -950,6 +1073,7 @@ fn scan_pacman_apps(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                     install_dir: None,
                     residual_dirs: Vec::new(),
                     protected: is_protected_pkg(name),
+                    update_hint,
                 });
             }
             name.clear();
@@ -980,6 +1104,7 @@ fn scan_pacman_apps(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
 }
 
 fn scan_flatpak(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
+    let updates = query_flatpak_updates();
     let Ok(out) = Command::new("flatpak")
         .env("LC_ALL", "C")
         .args(["list", "--app", "--columns=name,application,size"])
@@ -1014,8 +1139,70 @@ fn scan_flatpak(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                 install_dir: None,
                 residual_dirs: Vec::new(),
                 protected: false,
+                update_hint: updates.get(&id).cloned(),
             });
         }
+    }
+    apps
+}
+
+fn is_backup_dir_name(raw: &str) -> bool {
+    let lower = raw.to_lowercase();
+    lower.contains(".bak") || lower.ends_with(".old") || lower.ends_with("-bak")
+}
+
+/// Scan unmanaged third-party GUI apps under `/opt/*` (e.g., Antigravity, QQ, WeChat, Qoder).
+fn scan_system_opt_apps(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
+    let opt_dir = Path::new("/opt");
+    let Ok(rd) = fs::read_dir(opt_dir) else {
+        return Vec::new();
+    };
+    let mut cand_dirs: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let raw = entry.file_name().to_string_lossy().to_string();
+        if raw.starts_with('.') || raw == "containerd" || is_backup_dir_name(&raw) {
+            continue;
+        }
+        cand_dirs.push(p);
+    }
+    if cand_dirs.is_empty() {
+        return Vec::new();
+    }
+    let owners = query_pacman_owners(&cand_dirs);
+    let du = dir_du_map(opt_dir);
+    let mut apps = Vec::new();
+
+    for path in cand_dirs {
+        // Skip directories already tracked by pacman (e.g. /opt/bytedance -> bytedance-feishu)
+        if owners.contains_key(&path) {
+            continue;
+        }
+        let raw = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let Some(matched) = find_matching_desktop(desktops, &path, &raw) else {
+            continue;
+        };
+        let size_bytes = du.get(&path).copied().unwrap_or(0);
+        let res_dirs = detect_residual_dirs(&matched.name, &raw);
+        apps.push(InstalledApp {
+            name: matched.name.clone(),
+            id: path.to_string_lossy().to_string(),
+            subtitle: format!("/opt/{}", raw),
+            source: AppSource::SystemOpt,
+            size_bytes,
+            icon: matched.icon.clone(),
+            desktop_file: Some(matched.path.clone()),
+            install_dir: Some(path),
+            residual_dirs: res_dirs,
+            protected: false,
+            update_hint: None,
+        });
     }
     apps
 }
@@ -1032,7 +1219,7 @@ fn scan_portable_and_appimages(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
         for entry in rd.flatten() {
             let path = entry.path();
             let raw = entry.file_name().to_string_lossy().to_string();
-            if raw.starts_with('.') || raw == "squashfs-root" {
+            if raw.starts_with('.') || raw == "squashfs-root" || is_backup_dir_name(&raw) {
                 continue;
             }
             let is_appimage = raw.to_lowercase().ends_with(".appimage");
@@ -1067,6 +1254,7 @@ fn scan_portable_and_appimages(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                 install_dir: Some(if path.is_dir() { path } else { apps_dir.clone() }),
                 residual_dirs: res_dirs,
                 protected: false,
+                update_hint: None,
             });
         }
     }
@@ -1084,7 +1272,7 @@ fn scan_portable_and_appimages(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                     continue;
                 }
                 let raw = entry.file_name().to_string_lossy().to_string();
-                if raw.starts_with('.') {
+                if raw.starts_with('.') || is_backup_dir_name(&raw) {
                     continue;
                 }
                 seen_paths.insert(path.clone());
@@ -1103,6 +1291,7 @@ fn scan_portable_and_appimages(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                     install_dir: Some(path),
                     residual_dirs: res_dirs,
                     protected: false,
+                    update_hint: None,
                 });
             }
         }
@@ -1126,6 +1315,7 @@ fn scan_portable_and_appimages(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                     install_dir: p.parent().map(|pp| pp.to_path_buf()),
                     residual_dirs: res_dirs,
                     protected: false,
+                    update_hint: None,
                 });
             }
         }
@@ -1176,6 +1366,7 @@ fn scan_local_bins(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
             install_dir: Some(dir.clone()),
             residual_dirs: Vec::new(),
             protected: raw == "cosmic-files" || raw.starts_with("cosmic-ime"),
+            update_hint: None,
         });
     }
     apps
@@ -1189,6 +1380,7 @@ pub fn scan_all_apps() -> Vec<InstalledApp> {
     for app in scan_flatpak(&desktops)
         .into_iter()
         .chain(scan_portable_and_appimages(&desktops))
+        .chain(scan_system_opt_apps(&desktops))
         .chain(scan_pacman_apps(&desktops))
         .chain(scan_local_bins(&desktops))
     {
@@ -1214,19 +1406,56 @@ fn trash_path(p: &Path) -> Result<(), String> {
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr);
-        Err(format!("移入回收站失败：{}", err.trim()))
+        if err.contains("Not supported") || err.contains("不支持") {
+            Err("当前所在分区（如系统临时挂载或只读分区）不支持回收站，请在终端手动删除".to_string())
+        } else {
+            Err(format!("移入回收站失败：{}", err.trim()))
+        }
     }
 }
 
+fn launch_terminal_update(app: &InstalledApp) {
+    let safe_name = app.name.replace('\'', "");
+    let safe_id = app.id.replace('\'', "");
+    let script = match app.source {
+        AppSource::Flatpak => format!(
+            "echo '=== 更新 Flatpak 应用：{} ({}) ==='; \
+             flatpak update {}; \
+             echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
+            safe_name, safe_id, safe_id
+        ),
+        _ => format!(
+            "echo '=== 更新系统软件包：{} ({}) ==='; \
+             echo '提示：为避免 Arch 半更新依赖冲突，将执行完整同步升级 (pacman -Syu)'; \
+             sudo pacman -Syu; \
+             echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
+            safe_name, safe_id
+        ),
+    };
+    let _ = Command::new("cosmic-term")
+        .args(["-e", "bash", "-lc", &script])
+        .spawn();
+}
+
 fn launch_terminal_uninstall(app: &InstalledApp) {
-    let script = format!(
-        "echo '=== 交互式卸载：{} ({}) ==='; \
-         sudo pacman -Rns {}; \
-         echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
-        app.name.replace('\'', ""),
-        app.id.replace('\'', ""),
-        app.id
-    );
+    let safe_name = app.name.replace('\'', "");
+    let safe_id = app.id.replace('\'', "");
+    let script = match app.source {
+        AppSource::SystemOpt => format!(
+            "echo '=== 交互式卸载 /opt 第三方应用：{} ({}) ==='; \
+             echo '即将删除目录：{}'; \
+             read -p '确认删除请输入 yes: ' ans; \
+             if [ \"$ans\" = \"yes\" ]; then sudo rm -rf '{}'; echo '已删除'; else echo '已取消'; fi; \
+             echo ''; echo '按回车关闭窗口...'; read -r",
+            safe_name, safe_id, safe_id, safe_id
+        ),
+        _ => format!(
+            "echo '=== 交互式卸载：{} ({}) ==='; \
+             sudo pacman -Rns {}; \
+             echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
+            safe_name, safe_id, safe_id
+        ),
+    };
     let _ = Command::new("cosmic-term")
         .args(["-e", "bash", "-lc", &script])
         .spawn();
@@ -1257,7 +1486,7 @@ pub fn uninstall_app(app: &InstalledApp, clean_residual: bool) -> Result<String,
                     stdout.trim()
                 };
                 if detail.contains("dismissed") || detail.contains("Not authorized") {
-                    return Err("已取消管理员授权".to_string());
+                    return Err("已取消管理员授权（若无图形弹窗，请点「终端卸载」）".to_string());
                 }
                 let short: String = detail.lines().take(3).collect::<Vec<_>>().join(" | ");
                 return Err(format!(
@@ -1269,6 +1498,29 @@ pub fn uninstall_app(app: &InstalledApp, clean_residual: bool) -> Result<String,
                         &short
                     }
                 ));
+            }
+        }
+        AppSource::SystemOpt => {
+            let p = PathBuf::from(&app.id);
+            if !p.starts_with("/opt/") || p == Path::new("/opt/") {
+                return Err("非法系统路径，已拒绝删除".to_string());
+            }
+            let out = Command::new("pkexec")
+                .args(["rm", "-rf", &app.id])
+                .output()
+                .map_err(|e| format!("无法调用 pkexec 授权：{}", e))?;
+            if out.status.success() {
+                if let Some(ref desktop) = app.desktop_file {
+                    if desktop.starts_with(&home) && desktop.exists() {
+                        let _ = trash_path(desktop);
+                    }
+                }
+                let _ = Command::new("update-desktop-database")
+                    .arg(home.join(".local/share/applications"))
+                    .output();
+                format!("已移除系统第三方应用「{}」({})", app.name, app.id)
+            } else {
+                return Err("授权取消或无权限删除 /opt 目录，请改用「终端卸载」".to_string());
             }
         }
         AppSource::Flatpak => {

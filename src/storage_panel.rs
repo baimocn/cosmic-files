@@ -174,7 +174,8 @@ pub fn list_disks() -> Vec<DiskInfo> {
     let mut out = Vec::new();
     for (label, path) in mount_points {
         let Ok(res) = Command::new("df")
-            .args(["-B1", "--output=source,fstype,size,used,avail,target"])
+            .env("LC_ALL", "C")
+            .args(["-B1", "--output=source,fstype,size,used,avail"])
             .arg(&path)
             .output()
         else {
@@ -188,16 +189,19 @@ pub fn list_disks() -> Vec<DiskInfo> {
             continue;
         };
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 6 {
+        if parts.len() < 5 {
             continue;
         }
-        let total = parts[2].parse::<u64>().unwrap_or(0);
-        let used = parts[3].parse::<u64>().unwrap_or(0);
-        let avail = parts[4].parse::<u64>().unwrap_or(0);
+        let n = parts.len();
+        let avail = parts[n - 1].parse::<u64>().unwrap_or(0);
+        let used = parts[n - 2].parse::<u64>().unwrap_or(0);
+        let total = parts[n - 3].parse::<u64>().unwrap_or(0);
+        let fs_type = parts[n - 4].to_string();
+        let device = parts[..n - 4].join(" ");
         out.push(DiskInfo {
             label,
-            device: parts[0].to_string(),
-            fs_type: parts[1].to_string(),
+            device,
+            fs_type,
             total,
             used,
             avail,
