@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""
+cosmic-app-updater: Protocol-driven universal Linux app update checker & updater.
+
+Supported universal protocols (zero app-specific hardcoding):
+  1. pacman / AUR        : `pacman -Qu` + `paru -Qua`
+  2. Flatpak             : `flatpak remote-ls --updates --app`
+  3. Electron Generic    : parses `<app>/resources/app-update.yml` -> fetches `<url>/latest-linux.yml`
+                           + checks `~/.cache/<updaterCacheDirName>/pending/*.deb`
+  4. VS Code / Forks     : parses `<app>/resources/app/product.json` (`updateUrl` + `quality`)
+                           -> queries `<updateUrl>/api/update/linux-x64/<quality>/latest`
+  5. GitHub Releases     : optional declarative `~/.config/cosmic-updater/github.json`
+                           mapping local app dir/AppImage prefix -> `owner/repo`
+"""
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+GITHUB_MAP_FILE = HOME / ".config/cosmic-updater/github.json"
+DEFAULT_UA = "cosmic-app-updater/1.0"
+
+
+def run_cmd(args, timeout=8, env_extra=None):
+    env = os.environ.copy()
+    env["LC_ALL"] = "C"
+    if env_extra:
+        env.update(env_extra)
+    try:
+        return subprocess.run(
+            args, capture_output=True, text=True, timeout=timeout, env=env
+        )
+    except Exception:
+        return None
+
+
+def http_get(url, headers=None, timeout=6):
+    hdrs = {"User-Agent": DEFAULT_UA}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="ignore")
+
+
+def ver_tuple(v: str):
+    nums = [int(x) for x in re.findall(r"\d+", v or "")]
+    return tuple(nums) if nums else (0,)
+
+
+def is_newer(remote: str, local: str) -> bool:
+    if not remote:
+        return False
+    if not local:
+        return True
+    r_clean = remote.lstrip("vV").strip()
+    l_clean = local.lstrip("vV").strip()
+    if r_clean == l_clean:
+        return False
+    return ver_tuple(r_clean) > ver_tuple(l_clean)
+
+
+def extract_local_version(app_path: Path) -> str:
+    """Extract installed version from package.json, app.asar header, or filename."""
+    if app_path.is_dir():
+        for jf in [
+            app_path / "resources/app/package.json",
+            app_path / "package.json",
+        ]:
+            if jf.is_file():
+                try:
+                    data = json.loads(jf.read_text(errors="ignore"))
+                    v = data.get("version")
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()
+                except Exception:
+                    pass
+        # Parse ASAR header JSON cleanly to read embedded package.json version
+        asar = app_path / "resources/app.asar"
+        if asar.is_file():
+            try:
+                import struct
+
+                with asar.open("rb") as f:
+                    hdr_raw = f.read(16)
+                    if len(hdr_raw) == 16:
+                        hdr_pickle_size = struct.unpack("<I", hdr_raw[4:8])[0]
+                        str_len = struct.unpack("<I", hdr_raw[12:16])[0]
+                        if 0 < str_len <= 16 * 1024 * 1024:
+                            hdr_json = json.loads(
+                                f.read(str_len).decode("utf-8", errors="ignore")
+                            )
+                            pkg_entry = hdr_json.get("files", {}).get("package.json")
+                            if isinstance(pkg_entry, dict) and "offset" in pkg_entry:
+                                data_start = 8 + hdr_pickle_size
+                                f.seek(data_start + int(pkg_entry["offset"]))
+                                pkg_raw = f.read(
+                                    min(int(pkg_entry.get("size", 65536)), 65536)
+                                )
+                                pkg = json.loads(
+                                    pkg_raw.decode("utf-8", errors="ignore")
+                                )
+                                v = pkg.get("version")
+                                if isinstance(v, str) and v.strip():
+                                    return v.strip()
+            except Exception:
+                pass
+    # Fallback: version in file/dir name (e.g. Obsidian-1.15.1.AppImage, blender-5.3.0-linux-x64)
+    m = re.search(r"[-_vV](\d+\.\d+(?:\.\d+)*)", app_path.name)
+    return m.group(1) if m else ""
+
+
+def parse_app_update_yml(yml_path: Path):
+    txt = yml_path.read_text(errors="ignore")
+    url = ""
+    cache_dir = ""
+    headers = {}
+    in_headers = False
+    for line in txt.splitlines():
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        if not line.startswith(" "):
+            in_headers = False
+        s = line.strip()
+        if s.startswith("url:"):
+            url = s.split(":", 1)[1].strip().strip("'\"")
+        elif s.startswith("updaterCacheDirName:"):
+            cache_dir = s.split(":", 1)[1].strip().strip("'\"")
+        elif s.startswith("requestHeaders:"):
+            in_headers = True
+        elif in_headers and ":" in s:
+            k, v = s.split(":", 1)
+            headers[k.strip()] = v.strip().strip("'\"")
+    return url, cache_dir, headers
+
+
+def check_electron_app(app_dir: Path):
+    yml_path = app_dir / "resources/app-update.yml"
+    if not yml_path.is_file():
+        return None
+    url, cache_dir, headers = parse_app_update_yml(yml_path)
+    local_ver = extract_local_version(app_dir)
+
+    # 1. Check already-downloaded pending .deb/.AppImage in ~/.cache/<cache_dir>/pending
+    pending_file = None
+    pending_ver = ""
+    if cache_dir:
+        pdir = HOME / ".cache" / cache_dir / "pending"
+        if pdir.is_dir():
+            for f in sorted(pdir.iterdir()):
+                if f.suffix in (".deb", ".AppImage"):
+                    pending_file = str(f)
+                    m = re.search(r"[-_vV](\d+\.\d+(?:\.\d+)*)", f.name)
+                    if m:
+                        pending_ver = m.group(1)
+                    break
+
+    # 2. Query remote latest-linux.yml actively
+    remote_ver = ""
+    download_url = ""
+    if url:
+        manifest_url = url.rstrip("/") + "/latest-linux.yml"
+        try:
+            body = http_get(manifest_url, headers=headers, timeout=5)
+            mv = re.search(r"^version:\s*['\"]?([^\s'\"]+)", body, re.M)
+            mp = re.search(r"^path:\s*['\"]?(.+?)['\"]?$", body, re.M)
+            if mv:
+                remote_ver = mv.group(1).strip()
+            if mp:
+                rel = mp.group(1).strip()
+                if rel.startswith("http://") or rel.startswith("https://"):
+                    download_url = rel
+                else:
+                    download_url = (
+                        url.rstrip("/") + "/" + urllib.parse.quote(rel, safe="/")
+                    )
+        except Exception:
+            pass
+
+    target_ver = remote_ver or pending_ver
+    has_newer_pending = bool(pending_file) and (
+        not pending_ver or not local_ver or is_newer(pending_ver, local_ver)
+    )
+    if has_newer_pending or is_newer(target_ver, local_ver):
+        ver_label = target_ver or "新版"
+        if local_ver and target_ver:
+            hint = f"可更新 {local_ver} → {ver_label}"
+        else:
+            hint = f"可更新 → {ver_label}"
+        return {
+            "id": str(app_dir),
+            "protocol": "electron-deb",
+            "local_version": local_ver,
+            "remote_version": ver_label,
+            "hint": hint,
+            "pending_file": pending_file,
+            "download_url": download_url,
+            "headers": headers,
+        }
+    return None
+
+
+def check_vscode_app(app_dir: Path):
+    prod_path = app_dir / "resources/app/product.json"
+    if not prod_path.is_file():
+        return None
+    try:
+        prod = json.loads(prod_path.read_text(errors="ignore"))
+    except Exception:
+        return None
+    update_url = prod.get("updateUrl")
+    quality = prod.get("quality", "stable")
+    if not update_url:
+        return None
+    local_ver = extract_local_version(app_dir)
+    api = f"{update_url.rstrip('/')}/api/update/linux-x64/{quality}/latest"
+    try:
+        data = json.loads(http_get(api, timeout=5))
+        remote_ver = data.get("name") or data.get("productVersion") or ""
+        dl_url = data.get("url") or ""
+        if is_newer(remote_ver, local_ver):
+            return {
+                "id": str(app_dir),
+                "protocol": "vscode-tar",
+                "local_version": local_ver,
+                "remote_version": remote_ver,
+                "hint": f"可更新 {local_ver} → {remote_ver}",
+                "download_url": dl_url,
+            }
+    except Exception:
+        pass
+    return None
+
+
+def check_github_apps():
+    """Optional declarative GitHub Releases checker via ~/.config/cosmic-updater/github.json."""
+    if not GITHUB_MAP_FILE.is_file():
+        return []
+    try:
+        cfg = json.loads(GITHUB_MAP_FILE.read_text(errors="ignore"))
+    except Exception:
+        return []
+    results = []
+    apps_dir = HOME / "Applications"
+
+    def probe(item):
+        pattern = item.get("match", "")
+        repo = item.get("repo", "")
+        asset_re = item.get("asset_regex", r"\.AppImage$")
+        if not pattern or not repo:
+            return None
+        # Find highest-version executable local file matching prefix in ~/Applications
+        local_file = None
+        if apps_dir.is_dir():
+            matches = [
+                f
+                for f in apps_dir.iterdir()
+                if f.name.lower().startswith(pattern.lower())
+                and f.is_file()
+                and not f.name.endswith(".part")
+                and os.access(f, os.X_OK)
+            ]
+            if matches:
+                local_file = max(
+                    matches, key=lambda f: ver_tuple(extract_local_version(f))
+                )
+        if not local_file:
+            return None
+        local_ver = extract_local_version(local_file)
+        try:
+            rel = json.loads(
+                http_get(
+                    f"https://api.github.com/repos/{repo}/releases/latest",
+                    headers={"Accept": "application/vnd.github+json"},
+                    timeout=8,
+                )
+            )
+            tag = (rel.get("tag_name") or "").lstrip("vV")
+            dl_url = ""
+            for a in rel.get("assets", []):
+                if re.search(asset_re, a.get("name", ""), re.I):
+                    dl_url = a.get("browser_download_url", "")
+                    break
+            if is_newer(tag, local_ver) and dl_url:
+                return {
+                    "id": str(local_file),
+                    "protocol": "github-appimage",
+                    "local_version": local_ver,
+                    "remote_version": tag,
+                    "hint": f"可更新 {local_ver} → {tag}",
+                    "download_url": dl_url,
+                }
+        except Exception:
+            pass
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        for res in ex.map(probe, cfg if isinstance(cfg, list) else []):
+            if res:
+                results.append(res)
+    return results
+
+
+def check_pacman_and_aur():
+    updates = {}
+    # 1. Official repos (pacman -Qu)
+    r = run_cmd(["pacman", "-Qu"], timeout=6)
+    if r and r.stdout:
+        for line in r.stdout.splitlines():
+            ignored = "[ignored]" in line
+            clean = line.replace("[ignored]", "")
+            parts = clean.split()
+            if len(parts) >= 4 and parts[2] == "->":
+                pkg, old_v, new_v = parts[0], parts[1], parts[3]
+                updates[pkg] = {
+                    "id": pkg,
+                    "protocol": "pacman",
+                    "local_version": old_v,
+                    "remote_version": new_v,
+                    "hint": f"已被 IgnorePkg 锁定 → {new_v}" if ignored else f"可更新 {old_v} → {new_v}",
+                }
+    # 2. AUR packages (paru -Qua)
+    if shutil.which("paru"):
+        r = run_cmd(["paru", "-Qua"], timeout=8)
+        if r and r.stdout:
+            for line in r.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[2] == "->":
+                    pkg, old_v, new_v = parts[0], parts[1], parts[3]
+                    updates[pkg] = {
+                        "id": pkg,
+                        "protocol": "aur",
+                        "local_version": old_v,
+                        "remote_version": new_v,
+                        "hint": f"AUR 可更新 {old_v} → {new_v}",
+                    }
+    return list(updates.values())
+
+
+def check_flatpak():
+    updates = []
+    if not shutil.which("flatpak"):
+        return updates
+    r = run_cmd(
+        ["flatpak", "remote-ls", "--updates", "--app", "--columns=application,version"],
+        timeout=6,
+    )
+    if r and r.stdout:
+        for line in r.stdout.splitlines():
+            parts = line.split("\t")
+            if parts and parts[0].strip():
+                app_id = parts[0].strip()
+                ver = parts[1].strip() if len(parts) > 1 else ""
+                updates.append(
+                    {
+                        "id": app_id,
+                        "protocol": "flatpak",
+                        "local_version": "",
+                        "remote_version": ver,
+                        "hint": f"可更新 → {ver}" if ver else "有可用 Flatpak 更新",
+                    }
+                )
+    return updates
+
+
+def collect_all_updates():
+    scan_dirs = []
+    for base in [HOME / ".local/opt", HOME / "opt", Path("/opt")]:
+        if base.is_dir():
+            for d in base.iterdir():
+                if d.is_dir() and not d.name.startswith(".") and ".bak" not in d.name.lower():
+                    scan_dirs.append(d)
+
+    all_items = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [
+            ex.submit(check_pacman_and_aur),
+            ex.submit(check_flatpak),
+            ex.submit(check_github_apps),
+        ]
+        for d in scan_dirs:
+            futs.append(ex.submit(check_electron_app, d))
+            futs.append(ex.submit(check_vscode_app, d))
+        for f in concurrent.futures.as_completed(futs):
+            res = f.result()
+            if isinstance(res, list):
+                all_items.extend(res)
+            elif isinstance(res, dict):
+                all_items.append(res)
+    return all_items
+
+
+def download_file(url: str, dest: Path, headers=None):
+    hdrs = {"User-Agent": DEFAULT_UA}
+    if headers:
+        hdrs.update(headers)
+    cmd = ["curl", "-fL", "--progress-bar", "-o", str(dest)]
+    for k, v in hdrs.items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    cmd.append(url)
+    subprocess.run(cmd, check=True)
+
+
+def upgrade_all():
+    items = collect_all_updates()
+    if not items:
+        print("所有受支持协议的应用均已是最新版本，无需更新。")
+        return 0
+
+    print(f"=== 共发现 {len(items)} 项可更新，开始按协议顺序升级 ===")
+    has_pacman = any(x["protocol"] == "pacman" for x in items)
+    has_aur = any(x["protocol"] == "aur" for x in items)
+    has_flatpak = any(x["protocol"] == "flatpak" for x in items)
+    app_items = [
+        x for x in items if x["protocol"] not in ("pacman", "aur", "flatpak")
+    ]
+
+    failed = []
+    if has_aur and shutil.which("paru"):
+        print("\n>>> [系统/AUR] 正在执行 paru -Syu ...")
+        if subprocess.run(["paru", "-Syu"]).returncode != 0:
+            failed.append("AUR/系统包 (paru)")
+    elif has_pacman:
+        print("\n>>> [系统包] 正在执行 sudo pacman -Syu ...")
+        if subprocess.run(["sudo", "pacman", "-Syu"]).returncode != 0:
+            failed.append("系统包 (pacman)")
+
+    if has_flatpak:
+        print("\n>>> [Flatpak] 正在执行 flatpak update -y ...")
+        if subprocess.run(["flatpak", "update", "-y"]).returncode != 0:
+            failed.append("Flatpak 应用")
+
+    for idx, it in enumerate(app_items, 1):
+        print(f"\n>>> [{idx}/{len(app_items)}] 正在升级 {it['id']} ({it['hint']}) ...")
+        try:
+            rc = upgrade_single(it)
+            if rc != 0:
+                failed.append(it["id"])
+        except Exception as e:
+            print(f"⚠ 升级失败：{it['id']} -> {e}")
+            failed.append(it["id"])
+
+    print("\n========================================")
+    if failed:
+        print(f"⚠ 批量更新结束，以下项目未完成：{', '.join(failed)}")
+        return 1
+    print("✅ 全部更新完成！回到文件管理器点击刷新即可看到最新状态。")
+    return 0
+
+
+def upgrade_target(target_id: str):
+    if target_id == "all":
+        return upgrade_all()
+    items = collect_all_updates()
+    item = next((x for x in items if x["id"] == target_id), None)
+    if not item:
+        print(f"未发现「{target_id}」的待更新信息（可能已是最新版）。")
+        return 0
+    return upgrade_single(item)
+
+
+def upgrade_single(item: dict):
+    target_id = item["id"]
+    proto = item["protocol"]
+    print(f"=== 协议: {proto} | 目标: {target_id} | {item['hint']} ===")
+
+    if proto == "pacman":
+        subprocess.run(["sudo", "pacman", "-Syu"], check=True)
+    elif proto == "aur":
+        subprocess.run(["paru", "-Syu"], check=True)
+    elif proto == "flatpak":
+        subprocess.run(["flatpak", "update", "-y", target_id], check=True)
+    elif proto == "electron-deb":
+        app_dir = Path(target_id)
+        deb_path = Path(item["pending_file"]) if item.get("pending_file") else None
+        tmp_dl = None
+        if not deb_path or not deb_path.is_file():
+            dl_url = item.get("download_url")
+            if not dl_url:
+                print("错误：未找到 .deb 下载地址")
+                return 1
+            tmp_dl = Path(tempfile.mkdtemp(prefix="cosmic-deb-dl-"))
+            deb_path = tmp_dl / os.path.basename(urllib.parse.urlparse(dl_url).path or "update.deb")
+            print(f"正在下载：{dl_url}")
+            download_file(dl_url, deb_path, item.get("headers"))
+        try:
+            updater = str(HOME / ".local/bin/deb-app-update")
+            launch_bin = ""
+            app_desktop_dir = HOME / ".local/share/applications"
+            if app_desktop_dir.is_dir():
+                for df in app_desktop_dir.glob("*.desktop"):
+                    for line in df.read_text(errors="ignore").splitlines():
+                        if line.startswith("Exec=") and str(app_dir) in line:
+                            exec_val = line.split("=", 1)[1].strip()
+                            m = re.match(r'^"([^"]+)"|^(\S+)', exec_val)
+                            if m:
+                                cand = m.group(1) or m.group(2)
+                                if cand.startswith(str(app_dir)):
+                                    launch_bin = cand
+                                    break
+                    if launch_bin:
+                        break
+            cmd = [updater, str(app_dir), str(deb_path)]
+            if launch_bin:
+                cmd.append(launch_bin)
+            if str(app_dir).startswith("/opt/"):
+                cmd = ["sudo"] + cmd
+            subprocess.run(cmd, check=True)
+        finally:
+            if tmp_dl and tmp_dl.exists():
+                shutil.rmtree(tmp_dl, ignore_errors=True)
+    elif proto == "vscode-tar":
+        dl_url = item.get("download_url")
+        app_dir = Path(target_id)
+        parent = app_dir.parent
+        tmp = Path(tempfile.mkdtemp(prefix=".vscode-upd-", dir=str(parent)))
+        try:
+            tgz = tmp / "vscode.tar.gz"
+            print(f"正在下载官方更新包：{dl_url}")
+            download_file(dl_url, tgz)
+            extract_dir = tmp / "extract"
+            extract_dir.mkdir()
+            subprocess.run(["tar", "-xzf", str(tgz), "-C", str(extract_dir)], check=True)
+            new_dir = next((p for p in extract_dir.iterdir() if p.is_dir()), None)
+            if not new_dir:
+                print("错误：解包后未找到 VS Code 目录")
+                return 1
+            bak = parent / f"{app_dir.name}.old_swap_{os.getpid()}"
+            app_dir.rename(bak)
+            try:
+                new_dir.rename(app_dir)
+                shutil.rmtree(bak, ignore_errors=True)
+            except Exception:
+                bak.rename(app_dir)
+                raise
+            print("✅ VS Code 更新完成！重新打开即生效。")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    elif proto == "github-appimage":
+        old_file = Path(target_id)
+        dl_url = item.get("download_url")
+        new_name = os.path.basename(urllib.parse.urlparse(dl_url).path)
+        new_file = old_file.parent / new_name
+        part_file = old_file.parent / f".{new_name}.part"
+        print(f"正在下载新版 AppImage：{new_name}")
+        try:
+            download_file(dl_url, part_file)
+            part_file.chmod(0o755)
+            part_file.rename(new_file)
+        except Exception:
+            part_file.unlink(missing_ok=True)
+            raise
+        # Update any user .desktop Exec referencing the old AppImage path
+        app_desktop_dir = HOME / ".local/share/applications"
+        if app_desktop_dir.is_dir():
+            for df in app_desktop_dir.glob("*.desktop"):
+                txt = df.read_text(errors="ignore")
+                if str(old_file) in txt:
+                    df.write_text(txt.replace(str(old_file), str(new_file)))
+                    print(f"已同步更新快捷方式：{df.name}")
+        if new_file != old_file and old_file.exists():
+            subprocess.run(["gio", "trash", str(old_file)], check=False)
+        print(f"✅ 已更新为 {new_name}（旧版已移入回收站）")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Universal protocol-driven Linux app updater")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("check", help="Check all installed apps across universal protocols")
+    c.add_argument("--json", action="store_true", help="Output JSON array")
+    c.add_argument("--tsv", action="store_true", help="Output tab-separated lines: id<TAB>protocol<TAB>hint")
+    u = sub.add_parser("upgrade", help="Upgrade a specific app ID or 'all'")
+    u.add_argument("target", help="App ID (pkg name, flatpak ID, or path)")
+    args = ap.parse_args()
+
+    if args.cmd == "check":
+        items = collect_all_updates()
+        if args.json:
+            print(json.dumps(items, ensure_ascii=False))
+        elif args.tsv:
+            for it in items:
+                print(f"{it['id']}\t{it['protocol']}\t{it['hint']}")
+        else:
+            if not items:
+                print("所有受支持协议的应用均已是最新版本。")
+            for it in items:
+                print(f"[{it['protocol']:15s}] {it['id']} -> {it['hint']}")
+    elif args.cmd == "upgrade":
+        sys.exit(upgrade_target(args.target))
+
+
+if __name__ == "__main__":
+    main()

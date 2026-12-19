@@ -38,6 +38,7 @@ pub struct DirUsage {
     pub path: PathBuf,
     pub bytes: u64,
     pub color_idx: usize,
+    pub is_dir: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,6 +80,8 @@ pub struct CleanItem {
 pub enum StorageMsg {
     SwitchTab(StorageTab),
     SelectDisk(PathBuf),
+    DrillIntoDir(PathBuf),
+    DrillUp,
     Refresh,
     DirsLoaded(PathBuf, Vec<DirUsage>),
     ScanClean,
@@ -98,6 +101,7 @@ pub struct StoragePanelState {
     pub tab: StorageTab,
     pub disks: Vec<DiskInfo>,
     pub selected_disk: PathBuf,
+    pub browse_dir: PathBuf,
     pub disk_dirs: Vec<DirUsage>,
     pub cache: HashMap<PathBuf, Vec<DirUsage>>,
     pub scanning: bool,
@@ -117,6 +121,7 @@ impl Default for StoragePanelState {
             tab: StorageTab::Overview,
             disks: Vec::new(),
             selected_disk: PathBuf::from("/"),
+            browse_dir: PathBuf::from("/"),
             disk_dirs: Vec::new(),
             cache: HashMap::new(),
             scanning: false,
@@ -260,16 +265,10 @@ pub fn list_disks() -> Vec<DiskInfo> {
     out
 }
 
-pub fn analyze_top_dirs(target: &StdPath) -> Vec<DirUsage> {
-    let scan_path = if target == StdPath::new("/") {
-        crate::home_dir()
-    } else {
-        target.to_path_buf()
-    };
-
+pub fn analyze_dir_children(scan_path: &StdPath) -> Vec<DirUsage> {
     let Ok(out) = Command::new("timeout")
-        .args(["8", "du", "-B1", "-d", "1", "-x"])
-        .arg(&scan_path)
+        .args(["8", "du", "-B1", "-d", "1", "-x", "-a"])
+        .arg(scan_path)
         .output()
     else {
         return Vec::new();
@@ -293,18 +292,20 @@ pub fn analyze_top_dirs(target: &StdPath) -> Vec<DirUsage> {
     items.sort_by(|a, b| b.0.cmp(&a.0));
     items
         .into_iter()
-        .take(8)
+        .take(14)
         .enumerate()
         .map(|(idx, (bytes, path))| {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| path.to_string_lossy().to_string());
+            let is_dir = path.is_dir();
             DirUsage {
                 name,
                 path,
                 bytes,
                 color_idx: idx,
+                is_dir,
             }
         })
         .collect()
@@ -394,10 +395,24 @@ impl StoragePanelState {
         )
     }
 
+    fn disk_root_scan_dir(mp: &StdPath) -> PathBuf {
+        if mp == StdPath::new("/") {
+            crate::home_dir()
+        } else {
+            mp.to_path_buf()
+        }
+    }
+
     pub fn select_disk(&mut self, mp: PathBuf, force_refresh: bool) -> Task<StorageMsg> {
         self.selected_disk = mp.clone();
+        let root_dir = Self::disk_root_scan_dir(&mp);
+        self.scan_dir(root_dir, force_refresh)
+    }
+
+    pub fn scan_dir(&mut self, dir: PathBuf, force_refresh: bool) -> Task<StorageMsg> {
+        self.browse_dir = dir.clone();
         if !force_refresh {
-            if let Some(cached) = self.cache.get(&mp) {
+            if let Some(cached) = self.cache.get(&dir) {
                 self.disk_dirs = cached.clone();
                 self.scanning = false;
                 return Task::none();
@@ -408,14 +423,14 @@ impl StoragePanelState {
         Task::perform(
             async move {
                 let dirs = tokio::task::spawn_blocking({
-                    let p = mp.clone();
-                    move || analyze_top_dirs(&p)
+                    let p = dir.clone();
+                    move || analyze_dir_children(&p)
                 })
                 .await
                 .unwrap_or_default();
-                (mp, dirs)
+                (dir, dirs)
             },
-            |(mp, dirs)| StorageMsg::DirsLoaded(mp, dirs),
+            |(dir, dirs)| StorageMsg::DirsLoaded(dir, dirs),
         )
     }
 
@@ -432,13 +447,27 @@ impl StoragePanelState {
                 (Task::none(), None, false)
             }
             StorageMsg::SelectDisk(mp) => (self.select_disk(mp, false), None, false),
+            StorageMsg::DrillIntoDir(dir) => (self.scan_dir(dir, false), None, false),
+            StorageMsg::DrillUp => {
+                let root = Self::disk_root_scan_dir(&self.selected_disk);
+                let next = if self.browse_dir != root {
+                    self.browse_dir
+                        .parent()
+                        .map(|p| p.to_path_buf())
+                        .filter(|p| p.starts_with(&root))
+                        .unwrap_or(root)
+                } else {
+                    root
+                };
+                (self.scan_dir(next, false), None, false)
+            }
             StorageMsg::Refresh => {
                 self.disks = list_disks();
                 self.sys = load_system_overview();
                 if self.tab == StorageTab::Overview {
-                    self.cache.remove(&self.selected_disk);
-                    let mp = self.selected_disk.clone();
-                    (self.select_disk(mp, true), None, false)
+                    let dir = self.browse_dir.clone();
+                    self.cache.remove(&dir);
+                    (self.scan_dir(dir, true), None, false)
                 } else {
                     self.clean_banner = None;
                     (self.trigger_clean_scan(), None, false)
@@ -601,9 +630,9 @@ impl StoragePanelState {
                 });
                 return (self.trigger_clean_scan(), None, false);
             }
-            StorageMsg::DirsLoaded(mp, dirs) => {
-                self.cache.insert(mp.clone(), dirs.clone());
-                if self.selected_disk == mp {
+            StorageMsg::DirsLoaded(dir, dirs) => {
+                self.cache.insert(dir.clone(), dirs.clone());
+                if self.browse_dir == dir {
                     self.disk_dirs = dirs;
                     self.scanning = false;
                 }
@@ -905,8 +934,15 @@ impl StoragePanelState {
             .or_else(|| self.disks.first());
 
         let detail_section: Element<'a, M> = if let Some(disk) = current_disk {
+            let root_scan = Self::disk_root_scan_dir(&disk.mount_point);
+            let is_drilled = self.browse_dir != root_scan && self.browse_dir.starts_with(&root_scan);
+            let dir_sum_all: u64 = self.disk_dirs.iter().map(|d| d.bytes).sum();
             let top_sum: u64 = self.disk_dirs.iter().take(6).map(|d| d.bytes).sum();
-            let other_used = disk.used.saturating_sub(top_sum);
+            let other_used = if is_drilled {
+                dir_sum_all.saturating_sub(top_sum)
+            } else {
+                disk.used.saturating_sub(top_sum)
+            };
 
             let legend_row = |color: Color, name: &'static str, bytes: u64| {
                 Row::new()
@@ -915,6 +951,23 @@ impl StoragePanelState {
                     .push(color_dot_color(color))
                     .push(text::caption(name).width(Length::Fill))
                     .push(text::body(format_bytes_binary(bytes)))
+            };
+
+            let chart_widget = if is_drilled {
+                let folder_title = self
+                    .browse_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| self.browse_dir.display().to_string());
+                pie_chart_dir_widget(&folder_title, dir_sum_all, &self.disk_dirs)
+            } else {
+                pie_chart_widget(disk, &self.disk_dirs)
+            };
+
+            let open_target = if is_drilled {
+                self.browse_dir.clone()
+            } else {
+                disk.mount_point.clone()
             };
 
             let chart_card = container(
@@ -930,26 +983,42 @@ impl StoragePanelState {
                             .push(text::title4(&disk.label).width(Length::Fill))
                             .push(pill_badge(disk.fs_type.clone(), ACCENT_CYAN)),
                     )
-                    .push(pie_chart_widget(disk, &self.disk_dirs))
+                    .push(chart_widget)
                     .push(
                         Column::new()
                             .spacing(6)
                             .width(Length::Fill)
-                            .push(legend_row(SLICE_COLORS[0], "Top 6 大目录合计", top_sum))
-                            .push(legend_row(OTHER_SLICE_COLOR, "系统 / 其他已用", other_used))
-                            .push(legend_row(FREE_SLICE_COLOR, "可用剩余空间", disk.avail)),
+                            .push(legend_row(
+                                SLICE_COLORS[0],
+                                if is_drilled { "当前 Top 6 合计" } else { "Top 6 大目录合计" },
+                                top_sum,
+                            ))
+                            .push(legend_row(
+                                OTHER_SLICE_COLOR,
+                                if is_drilled { "本目录其余项" } else { "系统 / 其他已用" },
+                                other_used,
+                            ))
+                            .push(legend_row(FREE_SLICE_COLOR, "分区可用剩余空间", disk.avail)),
                     )
                     .push(divider::horizontal::light())
                     .push(text::caption(format!(
                         "{}  →  {}",
                         disk.device,
-                        disk.mount_point.display()
+                        if is_drilled {
+                            self.browse_dir.display().to_string()
+                        } else {
+                            disk.mount_point.display().to_string()
+                        }
                     )))
                     .push(
-                        button::suggested("打开该磁盘目录")
-                            .leading_icon(icon::from_name("folder-open-symbolic"))
-                            .on_press(map_msg(StorageMsg::OpenPath(disk.mount_point.clone())))
-                            .width(Length::Fill),
+                        button::suggested(if is_drilled {
+                            "在文件视图打开当前目录"
+                        } else {
+                            "打开该磁盘目录"
+                        })
+                        .leading_icon(icon::from_name("folder-open-symbolic"))
+                        .on_press(map_msg(StorageMsg::OpenPath(open_target)))
+                        .width(Length::Fill),
                     ),
             )
             .class(cosmic::theme::Container::Card)
@@ -957,36 +1026,75 @@ impl StoragePanelState {
             .width(Length::Fixed(336.0))
             .height(Length::Fill);
 
+            // Breadcrumb bar for directory drill-down
+            let root_label = if disk.mount_point == StdPath::new("/") {
+                "主目录".to_string()
+            } else {
+                disk.label.clone()
+            };
+            let mut crumbs = Row::new().spacing(4).align_y(Alignment::Center).push(
+                button::custom(text::caption(root_label))
+                    .padding([3, 8])
+                    .class(if !is_drilled {
+                        cosmic::theme::Button::Suggested
+                    } else {
+                        cosmic::theme::Button::Standard
+                    })
+                    .on_press(map_msg(StorageMsg::DrillIntoDir(root_scan.clone()))),
+            );
+            if let Ok(rel) = self.browse_dir.strip_prefix(&root_scan) {
+                let mut acc = root_scan.clone();
+                let comps: Vec<_> = rel.components().collect();
+                let last_idx = comps.len().saturating_sub(1);
+                for (i, comp) in comps.into_iter().enumerate() {
+                    acc = acc.join(comp.as_os_str());
+                    let seg_name = comp.as_os_str().to_string_lossy().to_string();
+                    let target_path = acc.clone();
+                    crumbs = crumbs.push(text::caption("›")).push(
+                        button::custom(text::caption(seg_name))
+                            .padding([3, 8])
+                            .class(if i == last_idx {
+                                cosmic::theme::Button::Suggested
+                            } else {
+                                cosmic::theme::Button::Standard
+                            })
+                            .on_press(map_msg(StorageMsg::DrillIntoDir(target_path))),
+                    );
+                }
+            }
+
+            let mut dir_header = Row::new()
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(accent_strip_widget(ACCENT_CYAN, 18.0))
+                .push(scrollable::horizontal(crumbs).width(Length::Fill));
+            if is_drilled {
+                dir_header = dir_header.push(
+                    button::standard("返回上级")
+                        .leading_icon(icon::from_name("go-up-symbolic"))
+                        .padding([4, 10])
+                        .on_press(map_msg(StorageMsg::DrillUp)),
+                );
+            } else {
+                dir_header = dir_header.push(text::caption("点击文件夹可逐层下钻"));
+            }
+
             let mut dir_list = Column::new()
                 .spacing(6)
-                .push(
-                    Row::new()
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .push(accent_strip_widget(ACCENT_CYAN, 18.0))
-                        .push(
-                            text::title4(if disk.mount_point == StdPath::new("/") {
-                                "主目录空间占用排行"
-                            } else {
-                                "一级目录空间占用排行"
-                            })
-                            .width(Length::Fill),
-                        )
-                        .push(text::caption("点击直达目录")),
-                )
+                .push(dir_header)
                 .push(divider::horizontal::light());
 
             if self.scanning {
                 dir_list = dir_list.push(empty_state_view(
                     "system-search-symbolic",
-                    "正在后台统计大目录空间占用",
+                    "正在后台统计目录空间占用",
                     "统计完成后将按真实占盘体积从大到小排列",
                 ));
             } else if self.disk_dirs.is_empty() {
                 dir_list = dir_list.push(empty_state_view(
                     "folder-symbolic",
-                    "暂无子目录占用数据",
-                    "点击右上角刷新按钮重新扫描当前分区",
+                    "当前目录为空或无权限读取",
+                    "点击「返回上级」或右上角刷新重试",
                 ));
             } else {
                 let max_bytes = self
@@ -995,34 +1103,63 @@ impl StoragePanelState {
                     .map(|d| d.bytes)
                     .unwrap_or(1)
                     .max(1) as f32;
+                let pct_base = if is_drilled && dir_sum_all > 0 {
+                    dir_sum_all as f64
+                } else {
+                    disk.total.max(1) as f64
+                };
                 for d in &self.disk_dirs {
-                    let pct = if disk.total > 0 {
-                        (d.bytes as f64 / disk.total as f64) * 100.0
-                    } else {
-                        0.0
-                    };
+                    let pct = (d.bytes as f64 / pct_base) * 100.0;
                     let bar_ratio = (d.bytes as f32 / max_bytes).clamp(0.02, 1.0);
                     let slice_color = SLICE_COLORS[d.color_idx % SLICE_COLORS.len()];
-                    let row_btn = button::custom(
+                    let item_icon = if d.is_dir {
+                        "folder-symbolic"
+                    } else {
+                        large_file_icon(&d.name)
+                    };
+                    let click_msg = if d.is_dir {
+                        map_msg(StorageMsg::DrillIntoDir(d.path.clone()))
+                    } else {
+                        map_msg(StorageMsg::OpenPath(self.browse_dir.clone()))
+                    };
+
+                    let mut title_row = Row::new()
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .push(color_dot_widget(d.color_idx))
+                        .push(icon::from_name(item_icon).size(15))
+                        .push(text::body(&d.name).width(Length::Fill))
+                        .push(text::body(format_bytes_binary(d.bytes)))
+                        .push(pill_badge(format!("{:.1}%", pct), slice_color));
+                    if d.is_dir {
+                        title_row = title_row.push(text::caption("›"));
+                    }
+
+                    let main_btn = button::custom(
                         Column::new()
                             .spacing(6)
-                            .push(
-                                Row::new()
-                                    .spacing(8)
-                                    .align_y(Alignment::Center)
-                                    .push(color_dot_widget(d.color_idx))
-                                    .push(icon::from_name("folder-symbolic").size(15))
-                                    .push(text::body(&d.name).width(Length::Fill))
-                                    .push(text::body(format_bytes_binary(d.bytes)))
-                                    .push(pill_badge(format!("{:.1}%", pct), slice_color)),
-                            )
+                            .push(title_row)
                             .push(colored_bar_widget(bar_ratio, slice_color, 6.5)),
                     )
                     .width(Length::Fill)
-                    .padding([9, 12])
+                    .padding([8, 10])
                     .class(cosmic::theme::Button::MenuItem)
-                    .on_press(map_msg(StorageMsg::OpenPath(d.path.clone())));
-                    dir_list = dir_list.push(row_btn);
+                    .on_press(click_msg);
+
+                    let row_wrap = Row::new()
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .push(main_btn)
+                        .push(
+                            button::icon(icon::from_name("folder-open-symbolic"))
+                                .extra_small()
+                                .on_press(map_msg(StorageMsg::OpenPath(if d.is_dir {
+                                    d.path.clone()
+                                } else {
+                                    self.browse_dir.clone()
+                                }))),
+                        );
+                    dir_list = dir_list.push(row_wrap);
                 }
             }
 
@@ -1801,6 +1938,37 @@ pub fn pie_chart_widget<'a, Message: 'a>(
             format_bytes_binary(disk.total)
         ),
         center_avail: format!("可用 {}", format_bytes_binary(disk.avail)),
+    };
+
+    Canvas::new(chart)
+        .width(Length::Fixed(230.0))
+        .height(Length::Fixed(230.0))
+        .into()
+}
+
+pub fn pie_chart_dir_widget<'a, Message: 'a>(
+    folder_name: &str,
+    dir_total: u64,
+    dirs: &[DirUsage],
+) -> Element<'a, Message> {
+    let slices: Vec<(Color, u64)> = dirs
+        .iter()
+        .take(6)
+        .map(|d| (SLICE_COLORS[d.color_idx % SLICE_COLORS.len()], d.bytes))
+        .collect();
+    let short_name: String = if folder_name.chars().count() > 12 {
+        format!("{}…", folder_name.chars().take(11).collect::<String>())
+    } else {
+        folder_name.to_string()
+    };
+
+    let chart = DiskPieChart {
+        used_bytes: dir_total,
+        total_bytes: dir_total.max(1),
+        slices,
+        center_pct: format_bytes_binary(dir_total),
+        center_used: short_name,
+        center_avail: format!("{} 个子项", dirs.len()),
     };
 
     Canvas::new(chart)

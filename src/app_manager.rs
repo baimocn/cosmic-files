@@ -110,6 +110,7 @@ pub enum AppMgrMsg {
     ConfirmUninstall(String),
     UninstallInTerminal(String),
     UpdateInTerminal(String),
+    UpdateAllInTerminal,
     UninstallDone(String, Result<String, String>),
     DismissBanner,
     OpenLocation(PathBuf),
@@ -222,6 +223,18 @@ impl AppManagerState {
                         format!("已在 COSMIC 终端打开「{}」的更新流程，完成后点右上角刷新即可", app.name),
                     ));
                 }
+                (Task::none(), None, false)
+            }
+            AppMgrMsg::UpdateAllInTerminal => {
+                let count = self.apps_list.iter().filter(|a| a.update_hint.is_some()).count();
+                launch_terminal_update_all();
+                self.status_banner = Some((
+                    false,
+                    format!(
+                        "已在 COSMIC 终端启动全部 {} 项应用的顺序更新，完成后点右上角刷新即可",
+                        count
+                    ),
+                ));
                 (Task::none(), None, false)
             }
             AppMgrMsg::ConfirmUninstall(id) => {
@@ -803,7 +816,7 @@ impl AppManagerState {
             ));
         }
 
-        let header = Row::new()
+        let mut header = Row::new()
             .spacing(10)
             .align_y(Alignment::Center)
             .push(icon::from_name("system-software-install-symbolic").size(22))
@@ -817,12 +830,19 @@ impl AppManagerState {
                         filtered.len(),
                         format_bytes_binary(total_shown_bytes)
                     ))),
-            )
-            .push(
-                button::standard("返回文件")
-                    .leading_icon(icon::from_name("go-previous-symbolic"))
-                    .on_press(map_msg(AppMgrMsg::BackToFiles)),
             );
+        if count_updatable > 0 {
+            header = header.push(
+                button::suggested(format!("一键全部更新 ({})", count_updatable))
+                    .leading_icon(icon::from_name("software-update-available-symbolic"))
+                    .on_press(map_msg(AppMgrMsg::UpdateAllInTerminal)),
+            );
+        }
+        header = header.push(
+            button::standard("返回文件")
+                .leading_icon(icon::from_name("go-previous-symbolic"))
+                .on_press(map_msg(AppMgrMsg::BackToFiles)),
+        );
 
         let mut root = Column::new()
             .spacing(10)
@@ -1707,6 +1727,15 @@ fn launch_terminal_update(app: &InstalledApp) {
     );
     let _ = Command::new("cosmic-term")
         .args(["-e", "bash", "-lc", &script])
+        .spawn();
+}
+
+fn launch_terminal_update_all() {
+    let script = "echo '=== COSMIC 应用中心 · 一键全部更新 ==='; \
+         ~/.local/bin/cosmic-app-updater upgrade all; \
+         echo ''; echo '全部更新流程结束，按回车关闭窗口后在界面点刷新即可...'; read -r";
+    let _ = Command::new("cosmic-term")
+        .args(["-e", "bash", "-lc", script])
         .spawn();
 }
 
