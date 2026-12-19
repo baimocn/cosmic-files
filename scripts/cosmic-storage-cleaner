@@ -250,8 +250,9 @@ def scan_yellow_rules():
     return rules
 
 
-def scan_large_files():
-    """Find top 25 single files > 150 MB under $HOME (fast bounded walk)."""
+def scan_large_files(root_dir: Path = None):
+    """Find top 40 single files > 150 MB under root_dir (fast bounded walk)."""
+    base = root_dir if (root_dir and root_dir.is_dir()) else HOME
     large = []
     skip_dirs = {
         ".git",
@@ -262,10 +263,17 @@ def scan_large_files():
         ".npm",
         "node_modules",
         ".venv",
+        "$RECYCLE.BIN",
+        "System Volume Information",
+        "lost+found",
     }
-    for root, dirs, files in os.walk(HOME):
+    for root, dirs, files in os.walk(base):
         rp = Path(root)
-        dirs[:] = [d for d in dirs if d not in skip_dirs and not d.startswith(".Trash")]
+        dirs[:] = [
+            d
+            for d in dirs
+            if d not in skip_dirs and not d.startswith(".Trash")
+        ]
         for fn in files:
             fp = rp / fn
             try:
@@ -277,7 +285,7 @@ def scan_large_files():
                 continue
     large.sort(key=lambda x: x[0], reverse=True)
     out = []
-    for sz, mtime, fp in large[:25]:
+    for sz, mtime, fp in large[:40]:
         rel = str(fp).replace(str(HOME), "~")
         dt = time.strftime("%Y-%m-%d", time.localtime(mtime))
         out.append(
@@ -294,11 +302,11 @@ def scan_large_files():
     return out
 
 
-def scan_all():
+def scan_all(large_root: Path = None):
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
         fg = ex.submit(scan_green_rules)
         fy = ex.submit(scan_yellow_rules)
-        fr = ex.submit(scan_large_files)
+        fr = ex.submit(scan_large_files, large_root)
         items = fg.result() + fy.result() + fr.result()
     return items
 
@@ -357,7 +365,8 @@ def run_clean(rule_ids):
                 shutil.rmtree(target, ignore_errors=True)
         elif rid.startswith("large_file:"):
             target = Path(rid.split(":", 1)[1])
-            if target.exists() and str(target).startswith(str(HOME)):
+            allowed_prefixes = (str(HOME), "/run/media/", "/mnt/", "/media/")
+            if target.exists() and str(target).startswith(allowed_prefixes):
                 print(f"→ 正在移入回收站：{target}")
                 subprocess.run(["gio", "trash", str(target)], check=False)
 
@@ -374,12 +383,14 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("scan", help="Scan reclaimable caches, build dirs, and large files")
     s.add_argument("--tsv", action="store_true", help="Output TSV for COSMIC Files UI")
+    s.add_argument("--large-root", default="", help="Root directory for Large File Radar (default: $HOME)")
     c = sub.add_parser("clean", help="Clean selected rule IDs")
     c.add_argument("ids", nargs="+", help="Rule IDs to clean")
     args = ap.parse_args()
 
     if args.cmd == "scan":
-        items = scan_all()
+        lroot = Path(args.large_root) if args.large_root else None
+        items = scan_all(lroot)
         if args.tsv:
             for it in items:
                 sudo_flag = "1" if it["needs_sudo"] else "0"

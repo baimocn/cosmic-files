@@ -65,6 +65,59 @@ pub enum CleanTier {
     Red,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LargeFileFilter {
+    All,
+    Video,
+    Archive,
+    DiskImage,
+    Model,
+    Other,
+}
+
+impl LargeFileFilter {
+    fn classify(name: &str) -> Self {
+        let lower = name.to_lowercase();
+        if lower.ends_with(".mp4")
+            || lower.ends_with(".mkv")
+            || lower.ends_with(".mov")
+            || lower.ends_with(".avi")
+            || lower.ends_with(".webm")
+        {
+            Self::Video
+        } else if lower.ends_with(".zip")
+            || lower.ends_with(".tar")
+            || lower.ends_with(".gz")
+            || lower.ends_with(".zst")
+            || lower.ends_with(".7z")
+            || lower.ends_with(".rar")
+            || lower.ends_with(".xz")
+        {
+            Self::Archive
+        } else if lower.ends_with(".iso")
+            || lower.ends_with(".img")
+            || lower.ends_with(".qcow2")
+            || lower.ends_with(".vdi")
+            || lower.ends_with(".vmdk")
+        {
+            Self::DiskImage
+        } else if lower.ends_with(".gguf")
+            || lower.ends_with(".safetensors")
+            || lower.ends_with(".pt")
+            || lower.ends_with(".bin")
+            || lower.ends_with(".onnx")
+        {
+            Self::Model
+        } else {
+            Self::Other
+        }
+    }
+
+    fn matches(self, name: &str) -> bool {
+        self == Self::All || Self::classify(name) == self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CleanItem {
     pub tier: CleanTier,
@@ -91,6 +144,8 @@ pub enum StorageMsg {
     ClearCleanSelection,
     RunCleanSelected,
     TrashLargeFile(String),
+    SetLargeFilter(LargeFileFilter),
+    SetLargeRoot(PathBuf),
     CleanFinished(Result<String, String>),
     DismissBanner,
     OpenPath(PathBuf),
@@ -113,6 +168,8 @@ pub struct StoragePanelState {
     pub clean_busy: bool,
     pub clean_selected: HashSet<String>,
     pub clean_banner: Option<String>,
+    pub large_filter: LargeFileFilter,
+    pub large_scan_root: PathBuf,
 }
 
 impl Default for StoragePanelState {
@@ -133,6 +190,8 @@ impl Default for StoragePanelState {
             clean_busy: false,
             clean_selected: HashSet::new(),
             clean_banner: None,
+            large_filter: LargeFileFilter::All,
+            large_scan_root: crate::home_dir(),
         }
     }
 }
@@ -328,12 +387,13 @@ pub fn resolve_mount_point(disks: &[DiskInfo], target: &StdPath) -> PathBuf {
     best.cloned().unwrap_or_else(|| PathBuf::from("/"))
 }
 
-fn run_cleaner_scan() -> Vec<CleanItem> {
+fn run_cleaner_scan(large_root: PathBuf) -> Vec<CleanItem> {
     let cleaner = crate::home_dir().join(".local/bin/cosmic-storage-cleaner");
     let Ok(out) = Command::new("timeout")
         .args(["30"])
         .arg(&cleaner)
-        .args(["scan", "--tsv"])
+        .args(["scan", "--tsv", "--large-root"])
+        .arg(&large_root)
         .output()
     else {
         return Vec::new();
@@ -385,9 +445,10 @@ impl StoragePanelState {
             return Task::none();
         }
         self.clean_scanning = true;
+        let lroot = self.large_scan_root.clone();
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(run_cleaner_scan)
+                tokio::task::spawn_blocking(move || run_cleaner_scan(lroot))
                     .await
                     .unwrap_or_default()
             },
@@ -620,6 +681,15 @@ impl StoragePanelState {
                     None,
                     false,
                 );
+            }
+            StorageMsg::SetLargeFilter(f) => {
+                self.large_filter = f;
+                (Task::none(), None, false)
+            }
+            StorageMsg::SetLargeRoot(root) => {
+                self.large_scan_root = root;
+                self.clean_banner = None;
+                (self.trigger_clean_scan(), None, false)
             }
             StorageMsg::CleanFinished(res) => {
                 self.clean_busy = false;
@@ -1422,41 +1492,110 @@ impl StoragePanelState {
         &'a self,
         map_msg: fn(StorageMsg) -> M,
     ) -> Element<'a, M> {
-        let red_items: Vec<&CleanItem> = self
+        let all_red: Vec<&CleanItem> = self
             .clean_items
             .iter()
             .filter(|i| i.tier == CleanTier::Red)
             .collect();
+        let red_items: Vec<&CleanItem> = all_red
+            .iter()
+            .copied()
+            .filter(|i| self.large_filter.matches(&i.name))
+            .collect();
         let red_total: u64 = red_items.iter().map(|i| i.bytes).sum();
 
+        let home = crate::home_dir();
+        let mut scope_row = Row::new()
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .push(text::caption("扫描范围："))
+            .push(
+                button::custom(text::caption("主目录 (~)"))
+                    .padding([4, 10])
+                    .class(if self.large_scan_root == home {
+                        cosmic::theme::Button::Suggested
+                    } else {
+                        cosmic::theme::Button::Standard
+                    })
+                    .on_press(map_msg(StorageMsg::SetLargeRoot(home.clone()))),
+            );
+        for d in &self.disks {
+            if d.mount_point == StdPath::new("/") {
+                continue;
+            }
+            let active = self.large_scan_root == d.mount_point;
+            scope_row = scope_row.push(
+                button::custom(text::caption(&d.label))
+                    .padding([4, 10])
+                    .class(if active {
+                        cosmic::theme::Button::Suggested
+                    } else {
+                        cosmic::theme::Button::Standard
+                    })
+                    .on_press(map_msg(StorageMsg::SetLargeRoot(d.mount_point.clone()))),
+            );
+        }
+
+        let type_btn = |label: &'static str, f: LargeFileFilter| {
+            let cnt = all_red.iter().filter(|i| f.matches(&i.name)).count();
+            button::custom(text::caption(format!("{} ({})", label, cnt)))
+                .padding([4, 10])
+                .class(if self.large_filter == f {
+                    cosmic::theme::Button::Suggested
+                } else {
+                    cosmic::theme::Button::Standard
+                })
+                .on_press(map_msg(StorageMsg::SetLargeFilter(f)))
+        };
+        let type_row = Row::new()
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .push(type_btn("全部", LargeFileFilter::All))
+            .push(type_btn("视频", LargeFileFilter::Video))
+            .push(type_btn("压缩包", LargeFileFilter::Archive))
+            .push(type_btn("镜像", LargeFileFilter::DiskImage))
+            .push(type_btn("模型", LargeFileFilter::Model))
+            .push(type_btn("其他", LargeFileFilter::Other));
+
+        let filter_bar = Row::new()
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .push(scrollable::horizontal(scope_row).width(Length::Fill))
+            .push(scrollable::horizontal(type_row));
+
         let header_card = tinted_card(
-            Row::new()
-                .spacing(12)
-                .align_y(Alignment::Center)
-                .push(accent_strip_widget(ACCENT_RED, 44.0))
+            Column::new()
+                .spacing(10)
                 .push(
-                    Column::new()
-                        .spacing(3)
-                        .width(Length::Fill)
+                    Row::new()
+                        .spacing(12)
+                        .align_y(Alignment::Center)
+                        .push(accent_strip_widget(ACCENT_RED, 44.0))
                         .push(
-                            Row::new()
-                                .spacing(8)
-                                .align_y(Alignment::Center)
-                                .push(text::title4(format!(
-                                    "大文件雷达 · Top {}",
-                                    red_items.len()
-                                )))
-                                .push(pill_badge("> 150 MB 真实占盘".to_string(), ACCENT_RED)),
+                            Column::new()
+                                .spacing(3)
+                                .width(Length::Fill)
+                                .push(
+                                    Row::new()
+                                        .spacing(8)
+                                        .align_y(Alignment::Center)
+                                        .push(text::title4(format!(
+                                            "大文件雷达 · 当前匹配 {} 项",
+                                            red_items.len()
+                                        )))
+                                        .push(pill_badge("> 150 MB 真实占盘".to_string(), ACCENT_RED)),
+                                )
+                                .push(text::caption(
+                                    "绝不会自动删除任何大文件：支持切换数据/外接盘扫描与按类型筛选",
+                                )),
                         )
-                        .push(text::caption(
-                            "绝不会自动删除任何大文件：可定位所在目录检查，或单条安全移入系统回收站",
+                        .push(colored_text(
+                            format_bytes_binary(red_total),
+                            ACCENT_RED,
+                            22.0,
                         )),
                 )
-                .push(colored_text(
-                    format_bytes_binary(red_total),
-                    ACCENT_RED,
-                    22.0,
-                )),
+                .push(filter_bar),
             ACCENT_RED,
             10.0,
         )
@@ -1467,14 +1606,14 @@ impl StoragePanelState {
         if self.clean_scanning {
             list = list.push(empty_state_view(
                 "find-location-symbolic",
-                "正在扫描主目录超大文件",
+                "正在扫描目标路径超大文件",
                 "正在按实际磁盘块占用排查 > 150 MB 的文件…",
             ));
         } else if red_items.is_empty() {
             list = list.push(empty_state_view(
                 "emblem-ok-symbolic",
-                "主目录下没有超过 150 MB 的单个大文件",
-                "空间非常健康，暂无需人工排查",
+                "当前范围与类型下没有超过 150 MB 的大文件",
+                "可切换其他文件类型或扫描范围查看",
             ));
         } else {
             let max_b = red_items.iter().map(|i| i.bytes).max().unwrap_or(1).max(1) as f32;

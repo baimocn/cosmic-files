@@ -242,6 +242,18 @@ def check_vscode_app(app_dir: Path):
     return None
 
 
+def get_github_token() -> str:
+    for env_k in ("GITHUB_TOKEN", "GH_TOKEN"):
+        val = os.environ.get(env_k, "").strip()
+        if val:
+            return val
+    if shutil.which("gh"):
+        r = run_cmd(["gh", "auth", "token"], timeout=3)
+        if r and r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return ""
+
+
 def check_github_apps():
     """Optional declarative GitHub Releases checker via ~/.config/cosmic-updater/github.json."""
     if not GITHUB_MAP_FILE.is_file():
@@ -252,6 +264,7 @@ def check_github_apps():
         return []
     results = []
     apps_dir = HOME / "Applications"
+    gh_token = get_github_token()
 
     def probe(item):
         pattern = item.get("match", "")
@@ -278,10 +291,13 @@ def check_github_apps():
             return None
         local_ver = extract_local_version(local_file)
         try:
+            hdrs = {"Accept": "application/vnd.github+json"}
+            if gh_token:
+                hdrs["Authorization"] = f"Bearer {gh_token}"
             rel = json.loads(
                 http_get(
                     f"https://api.github.com/repos/{repo}/releases/latest",
-                    headers={"Accept": "application/vnd.github+json"},
+                    headers=hdrs,
                     timeout=8,
                 )
             )

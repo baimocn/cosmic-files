@@ -1,41 +1,45 @@
-# cosmic-files (Enhanced Edition)
-File manager for the COSMIC desktop environment — **增强定制版**（基于上游 [pop-os/cosmic-files](https://github.com/pop-os/cosmic-files) 二次开发）。
+# COSMIC Files 增强版（个人深度定制）
 
-## 相比官方原版的新增特性
+基于 [pop-os/cosmic-files](https://github.com/pop-os/cosmic-files) 深度定制的 Linux 桌面文件管理器（适配 Arch / CachyOS + COSMIC 桌面环境），在完整保留原生 Wayland 拖拽、缩略图、回收站、MTP 手机与外接设备挂载能力的基础上，新增**仪表盘数据风**的存储监控、智能清理、大文件雷达与多协议应用管理中心。
 
-在 100% 保留官方原版 Wayland 原生拖拽、框选多选、标准回收站、缩略图、GVFS 外设/手机热插拔与多标签能力的基础上，无侵入式集成了三大实用增强：
+## 核心增强功能
 
-1. **存储与系统总览（`src/storage_panel.rs`）**
-   - 左侧磁盘区新增「**存储总览**」入口，同时支持**右键左侧任意磁盘/分区 →「查看存储与扇形图」**直达该盘分析。
-   - 采用真正镂空的 Canvas 环形扇形图、同色系圆角目录占用进度条、以及系统/内存/全机磁盘等高 KPI 仪表盘，点击目录可直接跳回文件视图清理。
-2. **统一应用管理与卸载中心（`src/app_manager.rs`）**
-   - 位于左侧栏快速访问最后一栏「**应用与卸载**」，双列卡片展示真实应用图标并按占用体积排序。
-   - 统一扫描并支持安全卸载 **Pacman 桌面应用 / 系统包、Flatpak、AppImage、绿色版（`~/opt`）及自建工具（`~/.local/bin`）**。
-3. **NTFS 脏盘自动只读挂载兜底（`src/mounter/gvfs.rs`）**
-   - 当外置 NTFS 移动硬盘因 Windows 快速启动或未安全弹出带有脏标志（dirty bit）导致常规挂载失败时，自动通过 `udisksctl` 以安全的**只读模式（`ro`）**挂载打开，避免直接报错打不开。
+### 1. 存储与系统仪表盘（左侧栏 → 存储总览）
+- **系统 KPI 仪表盘**：实时展示系统/CPU 线程、内存占用、全机磁盘可用空间与各挂载分区卡片（高占用 ≥85% 自动红色预警）。
+- **环形图 + 目录逐层下钻**：点击目录排行中的任意文件夹即可直接向内下钻，顶部提供可点击跳转的面包屑导航与「返回上级」，左侧环形图实时联动展示当前目录占比；每行支持一键跳回常规文件视图。
+- **智能存储清理（绿 / 黄分级）**：
+  - **绿灯安全清理**：`pacman` 旧包缓存（`paccache -rk2`）、`systemd` 旧日志、回收站、缩略图、浏览器缓存。
+  - **黄灯开发与构建缓存**：自动识别 `uv`、`pip`、`go-build`、`npm`、`cargo` 缓存，以及 `~/projects/` 下的 `target`、`node_modules`、`.venv` 等可重建构建产物。
+  - 涉及管理员权限的系统清理项会自动在 `cosmic-term` 中透明执行。
+- **大文件雷达（红灯警示）**：
+  - 按实际磁盘块占用（`min(st_size, st_blocks * 512)`，避免稀疏镜像虚报）排查 `> 150 MB` 超大文件。
+  - 支持切换扫描范围（主目录 / 外接与数据盘）及按类型筛选（全部 / 视频 / 压缩包 / 镜像 / 模型 / 其他）。
+  - 绝不自动硬删，仅提供「定位目录」与「安全移入回收站」。
 
----
+### 2. 应用管理与卸载中心（左侧栏 → 应用与卸载）
+- **全来源统一纳管**：覆盖桌面 `pacman` 应用、Flatpak、`AppImage`、绿色版（`~/.local/opt`、`~/opt`）、系统第三方应用（`/opt/*`）与 `~/.local/bin` 本地工具，带来源着色徽章与体积占比条。
+- **通用协议自动更新检测与一键全更**：
+  - 支持 `pacman` / `AUR (paru)`、`Flatpak`、Electron 通用更新协议（自动解析 ASAR 版本与 `app-update.yml` / `pending/*.deb`）、VS Code / Forks 更新 API、GitHub Releases（自动复用本机 `gh auth token` 防限流）。
+  - 支持单应用更新与顶栏 **「一键全部更新」**。
+- **安全卸载与残留清理**：核心系统组件受保护禁止误删；卸载时可展开选择是否同步将残留配置/缓存安全移入回收站。
 
-## Build the project from source
+### 3. 挂载与日常体验增强
+- **脏 NTFS 自动只读兜底**：当 Windows 双系统 NTFS 分区存在脏位导致默认挂载失败时，自动通过 `udisksctl` 以只读模式兜底挂载。
+- **清爽侧边栏**：隐藏闲置的「网络」入口（地址栏仍保留 `sftp://`、`smb://` 协议支持），将「回收站」「应用与卸载」「存储总览」紧凑分组。
 
-```sh
-# Clone the project using `git`
-git clone https://github.com/pop-os/cosmic-files
-# Change to the directory that was created by `git`
-cd cosmic-files
-# Build an optimized version using `cargo`, this may take a while
+## 快速构建与部署
+
+```bash
+# 1. 编译并安装文件管理器本体
 cargo build --release
-# Run the optimized version using `cargo`
-cargo run --release
+install -Dm755 target/release/cosmic-files ~/.local/bin/cosmic-files
+
+# 2. 一键安装配套后端引擎（更新器 + 存储清理器）
+./scripts/install-helpers.sh
 ```
 
-## Community and Contributing
+> 配套后端引擎位于 [`scripts/`](./scripts/) 目录，与 Rust 前端通过轻量 TSV 协议完全解耦；后续增改清理规则或更新源无需重新编译 `cosmic-files`。
 
-The COSMIC desktop environment is maintained by System76 for use in Pop!_OS. A list of all COSMIC projects can be found in the
-[cosmic-epoch](https://github.com/pop-os/cosmic-epoch) project's README. If you would like to discuss COSMIC and Pop!_OS, please
-consider joining the [Pop!_OS Chat](https://chat.pop-os.org/). More information and links can be found on the
-[Pop!_OS Website](https://pop.system76.com).
+## 致谢与许可
 
-## License
-
-This project is licensed under [GPLv3](LICENSE)
+本项目衍生自 System76 的 [pop-os/cosmic-files](https://github.com/pop-os/cosmic-files)，遵循原仓库开源许可证（GPL-3.0）。
