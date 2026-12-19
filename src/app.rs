@@ -1795,23 +1795,6 @@ impl App {
                 .data(ExtraNavPage::AppManager)
         });
 
-        if !MOUNTERS.is_empty() {
-            nav_model = nav_model.insert(|b| {
-                b.text(fl!("networks"))
-                    .icon(icon::icon(
-                        icon::from_name("network-workgroup-symbolic")
-                            .size(16)
-                            .handle(),
-                    ))
-                    .data(Location::Network(
-                        "network:///".to_string(),
-                        fl!("networks"),
-                        None,
-                    ))
-                    .divider_above()
-            });
-        }
-
         nav_model = nav_model.insert(|b| {
             b.text("存储总览".to_string())
                 .icon(icon::icon(
@@ -1820,7 +1803,6 @@ impl App {
                         .handle(),
                 ))
                 .data(ExtraNavPage::StorageOverview)
-                .divider_above()
         });
 
         // Collect all mounter items
