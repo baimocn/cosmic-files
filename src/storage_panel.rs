@@ -3,9 +3,9 @@
 use cosmic::iced::mouse;
 use cosmic::iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
 use cosmic::iced::{Alignment, Color, Length, Point, Rectangle, Renderer, Size, Task};
-use cosmic::widget::{button, container, divider, icon, scrollable, text, Column, Row};
+use cosmic::widget::{button, checkbox, container, divider, icon, scrollable, text, Column, Row};
 use cosmic::Element;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::fs;
 use std::path::{Path as StdPath, PathBuf};
@@ -50,16 +50,50 @@ pub struct SystemOverview {
     pub mem_total: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageTab {
+    Overview,
+    SmartClean,
+    LargeFiles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanTier {
+    Green,
+    Yellow,
+    Red,
+}
+
+#[derive(Debug, Clone)]
+pub struct CleanItem {
+    pub tier: CleanTier,
+    pub id: String,
+    pub name: String,
+    pub desc: String,
+    pub bytes: u64,
+    pub path: PathBuf,
+    pub needs_sudo: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum StorageMsg {
+    SwitchTab(StorageTab),
     SelectDisk(PathBuf),
     Refresh,
     DirsLoaded(PathBuf, Vec<DirUsage>),
+    ScanClean,
+    CleanLoaded(Vec<CleanItem>),
+    ToggleCleanItem(String, bool),
+    SelectAllGreen,
+    RunCleanSelected,
+    TrashLargeFile(String),
+    CleanFinished(Result<String, String>),
     OpenPath(PathBuf),
     BackToFiles,
 }
 
 pub struct StoragePanelState {
+    pub tab: StorageTab,
     pub disks: Vec<DiskInfo>,
     pub selected_disk: PathBuf,
     pub disk_dirs: Vec<DirUsage>,
@@ -67,11 +101,18 @@ pub struct StoragePanelState {
     pub scanning: bool,
     pub sys: SystemOverview,
     pub initialized: bool,
+    pub clean_items: Vec<CleanItem>,
+    pub clean_loaded: bool,
+    pub clean_scanning: bool,
+    pub clean_busy: bool,
+    pub clean_selected: HashSet<String>,
+    pub clean_banner: Option<String>,
 }
 
 impl Default for StoragePanelState {
     fn default() -> Self {
         Self {
+            tab: StorageTab::Overview,
             disks: Vec::new(),
             selected_disk: PathBuf::from("/"),
             disk_dirs: Vec::new(),
@@ -79,6 +120,12 @@ impl Default for StoragePanelState {
             scanning: false,
             sys: SystemOverview::default(),
             initialized: false,
+            clean_items: Vec::new(),
+            clean_loaded: false,
+            clean_scanning: false,
+            clean_busy: false,
+            clean_selected: HashSet::new(),
+            clean_banner: None,
         }
     }
 }
@@ -278,6 +325,42 @@ pub fn resolve_mount_point(disks: &[DiskInfo], target: &StdPath) -> PathBuf {
     best.cloned().unwrap_or_else(|| PathBuf::from("/"))
 }
 
+fn run_cleaner_scan() -> Vec<CleanItem> {
+    let cleaner = crate::home_dir().join(".local/bin/cosmic-storage-cleaner");
+    let Ok(out) = Command::new("timeout")
+        .args(["30"])
+        .arg(&cleaner)
+        .args(["scan", "--tsv"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let parts: Vec<&str> = line.splitn(7, '\t').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let tier = match parts[0] {
+            "green" => CleanTier::Green,
+            "yellow" => CleanTier::Yellow,
+            "red" => CleanTier::Red,
+            _ => continue,
+        };
+        let bytes = parts[2].parse::<u64>().unwrap_or(0);
+        items.push(CleanItem {
+            tier,
+            id: parts[1].to_string(),
+            bytes,
+            needs_sudo: parts[3] == "1",
+            path: PathBuf::from(parts[4]),
+            name: parts[5].to_string(),
+            desc: parts[6].to_string(),
+        });
+    }
+    items
+}
+
 impl StoragePanelState {
     pub fn open(&mut self, target_opt: Option<PathBuf>) -> Task<StorageMsg> {
         self.disks = list_disks();
@@ -285,10 +368,28 @@ impl StoragePanelState {
         self.initialized = true;
 
         let target_mp = match target_opt {
-            Some(ref p) => resolve_mount_point(&self.disks, p),
+            Some(ref p) => {
+                self.tab = StorageTab::Overview;
+                resolve_mount_point(&self.disks, p)
+            }
             None => self.selected_disk.clone(),
         };
         self.select_disk(target_mp, false)
+    }
+
+    fn trigger_clean_scan(&mut self) -> Task<StorageMsg> {
+        if self.clean_scanning {
+            return Task::none();
+        }
+        self.clean_scanning = true;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(run_cleaner_scan)
+                    .await
+                    .unwrap_or_default()
+            },
+            StorageMsg::CleanLoaded,
+        )
     }
 
     pub fn select_disk(&mut self, mp: PathBuf, force_refresh: bool) -> Task<StorageMsg> {
@@ -318,13 +419,177 @@ impl StoragePanelState {
 
     pub fn update(&mut self, msg: StorageMsg) -> (Task<StorageMsg>, Option<PathBuf>, bool) {
         match msg {
+            StorageMsg::SwitchTab(t) => {
+                self.tab = t;
+                if matches!(t, StorageTab::SmartClean | StorageTab::LargeFiles)
+                    && !self.clean_loaded
+                    && !self.clean_scanning
+                {
+                    return (self.trigger_clean_scan(), None, false);
+                }
+                (Task::none(), None, false)
+            }
             StorageMsg::SelectDisk(mp) => (self.select_disk(mp, false), None, false),
             StorageMsg::Refresh => {
                 self.disks = list_disks();
                 self.sys = load_system_overview();
-                self.cache.remove(&self.selected_disk);
-                let mp = self.selected_disk.clone();
-                (self.select_disk(mp, true), None, false)
+                if self.tab == StorageTab::Overview {
+                    self.cache.remove(&self.selected_disk);
+                    let mp = self.selected_disk.clone();
+                    (self.select_disk(mp, true), None, false)
+                } else {
+                    self.clean_banner = None;
+                    (self.trigger_clean_scan(), None, false)
+                }
+            }
+            StorageMsg::ScanClean => {
+                self.clean_banner = None;
+                (self.trigger_clean_scan(), None, false)
+            }
+            StorageMsg::CleanLoaded(items) => {
+                self.clean_selected.clear();
+                for it in &items {
+                    if it.tier == CleanTier::Green {
+                        self.clean_selected.insert(it.id.clone());
+                    }
+                }
+                self.clean_items = items;
+                self.clean_loaded = true;
+                self.clean_scanning = false;
+                (Task::none(), None, false)
+            }
+            StorageMsg::ToggleCleanItem(id, checked) => {
+                if checked {
+                    self.clean_selected.insert(id);
+                } else {
+                    self.clean_selected.remove(&id);
+                }
+                (Task::none(), None, false)
+            }
+            StorageMsg::SelectAllGreen => {
+                self.clean_selected.clear();
+                for it in &self.clean_items {
+                    if it.tier == CleanTier::Green {
+                        self.clean_selected.insert(it.id.clone());
+                    }
+                }
+                (Task::none(), None, false)
+            }
+            StorageMsg::RunCleanSelected => {
+                let ids: Vec<String> = self
+                    .clean_items
+                    .iter()
+                    .filter(|it| {
+                        it.tier != CleanTier::Red && self.clean_selected.contains(&it.id)
+                    })
+                    .map(|it| it.id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    self.clean_banner = Some("请先勾选至少一项要清理的缓存或构建目录".to_string());
+                    return (Task::none(), None, false);
+                }
+                let needs_sudo = self
+                    .clean_items
+                    .iter()
+                    .any(|it| it.needs_sudo && self.clean_selected.contains(&it.id));
+                let est_bytes: u64 = self
+                    .clean_items
+                    .iter()
+                    .filter(|it| self.clean_selected.contains(&it.id))
+                    .map(|it| it.bytes)
+                    .sum();
+
+                if needs_sudo {
+                    let quoted: Vec<String> = ids
+                        .iter()
+                        .map(|s| format!("'{}'", s.replace('\'', "")))
+                        .collect();
+                    let script = format!(
+                        "echo '=== COSMIC 智能存储清理（预计释放 {}）==='; \
+                         ~/.local/bin/cosmic-storage-cleaner clean {}; \
+                         echo ''; echo '清理完毕，按回车关闭窗口后在界面点「刷新统计」即可更新空间...'; read -r",
+                        format_bytes_binary(est_bytes),
+                        quoted.join(" ")
+                    );
+                    let _ = Command::new("cosmic-term")
+                        .args(["-e", "bash", "-lc", &script])
+                        .spawn();
+                    self.clean_banner = Some(format!(
+                        "已打开终端执行含系统项的清理（预计释放 {}），完成后点「刷新统计」查看最新空间",
+                        format_bytes_binary(est_bytes)
+                    ));
+                    return (Task::none(), None, false);
+                }
+
+                self.clean_busy = true;
+                self.clean_banner = Some(format!(
+                    "正在后台安全清理 {} 项（预计释放 {}）…",
+                    ids.len(),
+                    format_bytes_binary(est_bytes)
+                ));
+                let cleaner = crate::home_dir().join(".local/bin/cosmic-storage-cleaner");
+                return (
+                    Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let out = Command::new(&cleaner)
+                                    .arg("clean")
+                                    .args(&ids)
+                                    .output()
+                                    .map_err(|e| format!("无法调用清理引擎：{}", e))?;
+                                if out.status.success() {
+                                    Ok(format!(
+                                        "清理完成！已释放约 {}",
+                                        format_bytes_binary(est_bytes)
+                                    ))
+                                } else {
+                                    let err = String::from_utf8_lossy(&out.stderr);
+                                    Err(format!("清理未完全成功：{}", err.trim()))
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        },
+                        StorageMsg::CleanFinished,
+                    ),
+                    None,
+                    false,
+                );
+            }
+            StorageMsg::TrashLargeFile(id) => {
+                let cleaner = crate::home_dir().join(".local/bin/cosmic-storage-cleaner");
+                self.clean_busy = true;
+                return (
+                    Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let out = Command::new(&cleaner)
+                                    .args(["clean", &id])
+                                    .output()
+                                    .map_err(|e| format!("无法移入回收站：{}", e))?;
+                                if out.status.success() {
+                                    Ok("已将该大文件安全移入系统回收站（如需彻底释放，请清空回收站）".to_string())
+                                } else {
+                                    Err("移入回收站失败".to_string())
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()))
+                        },
+                        StorageMsg::CleanFinished,
+                    ),
+                    None,
+                    false,
+                );
+            }
+            StorageMsg::CleanFinished(res) => {
+                self.clean_busy = false;
+                self.disks = list_disks();
+                self.clean_banner = Some(match res {
+                    Ok(m) => format!("✓ {}", m),
+                    Err(e) => format!("⚠ {}", e),
+                });
+                return (self.trigger_clean_scan(), None, false);
             }
             StorageMsg::DirsLoaded(mp, dirs) => {
                 self.cache.insert(mp.clone(), dirs.clone());
@@ -634,16 +899,278 @@ impl StoragePanelState {
             container(text::caption("未检测到磁盘信息")).padding(24).into()
         };
 
+        let tab_btn = |label: &'static str, t: StorageTab| {
+            button::custom(text::caption(label))
+                .padding([6, 14])
+                .class(if self.tab == t {
+                    cosmic::theme::Button::Suggested
+                } else {
+                    cosmic::theme::Button::Standard
+                })
+                .on_press(map_msg(StorageMsg::SwitchTab(t)))
+        };
+
+        let sub_tabs = Row::new()
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(tab_btn("磁盘总览", StorageTab::Overview))
+            .push(tab_btn("智能清理", StorageTab::SmartClean))
+            .push(tab_btn("大文件雷达", StorageTab::LargeFiles));
+
+        let body: Element<'a, M> = match self.tab {
+            StorageTab::Overview => Column::new()
+                .spacing(12)
+                .height(Length::Fill)
+                .push(kpi_row)
+                .push(scrollable::horizontal(disk_tabs))
+                .push(detail_section)
+                .into(),
+            StorageTab::SmartClean => self.view_smart_clean(map_msg),
+            StorageTab::LargeFiles => self.view_large_files(map_msg),
+        };
+
         let root = Column::new()
             .spacing(12)
             .padding(16)
             .height(Length::Fill)
             .push(top_header)
-            .push(kpi_row)
-            .push(scrollable::horizontal(disk_tabs))
-            .push(detail_section);
+            .push(sub_tabs)
+            .push(body);
 
         container(root).width(Length::Fill).height(Length::Fill).into()
+    }
+
+    fn view_smart_clean<'a, M: Clone + 'static>(
+        &'a self,
+        map_msg: fn(StorageMsg) -> M,
+    ) -> Element<'a, M> {
+        let green_items: Vec<&CleanItem> = self
+            .clean_items
+            .iter()
+            .filter(|i| i.tier == CleanTier::Green)
+            .collect();
+        let yellow_items: Vec<&CleanItem> = self
+            .clean_items
+            .iter()
+            .filter(|i| i.tier == CleanTier::Yellow)
+            .collect();
+
+        let green_total: u64 = green_items.iter().map(|i| i.bytes).sum();
+        let yellow_total: u64 = yellow_items.iter().map(|i| i.bytes).sum();
+        let selected_bytes: u64 = self
+            .clean_items
+            .iter()
+            .filter(|i| i.tier != CleanTier::Red && self.clean_selected.contains(&i.id))
+            .map(|i| i.bytes)
+            .sum();
+        let selected_count = self
+            .clean_items
+            .iter()
+            .filter(|i| i.tier != CleanTier::Red && self.clean_selected.contains(&i.id))
+            .count();
+
+        let summary_card = container(
+            Row::new()
+                .spacing(14)
+                .align_y(Alignment::Center)
+                .push(
+                    Column::new()
+                        .spacing(3)
+                        .width(Length::Fill)
+                        .push(text::caption("当前已勾选预计可释放空间"))
+                        .push(text::title2(format_bytes_binary(selected_bytes)))
+                        .push(text::caption(format!(
+                            "绿灯安全项共 {} · 黄灯开发缓存与构建产物共 {}",
+                            format_bytes_binary(green_total),
+                            format_bytes_binary(yellow_total)
+                        ))),
+                )
+                .push(
+                    button::standard("仅选安全项")
+                        .on_press(map_msg(StorageMsg::SelectAllGreen)),
+                )
+                .push(
+                    button::destructive(if self.clean_busy {
+                        "清理中…".to_string()
+                    } else {
+                        format!("清理选中 ({})", selected_count)
+                    })
+                    .on_press(map_msg(StorageMsg::RunCleanSelected)),
+                ),
+        )
+        .class(cosmic::theme::Container::Card)
+        .padding(16)
+        .width(Length::Fill);
+
+        let mut list = Column::new().spacing(12).padding([2, 2]);
+        if self.clean_scanning {
+            list = list.push(
+                container(text::caption("正在后台深度扫描缓存与项目构建产物，请稍候…")).padding(24),
+            );
+        } else {
+            let build_group = |title: String, dot_color: Color, items: Vec<&'a CleanItem>| {
+                let mut col = Column::new().spacing(6).push(
+                    Row::new()
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .push(color_dot_color(dot_color))
+                        .push(text::title4(title)),
+                );
+                if items.is_empty() {
+                    col = col.push(text::caption("当前无待清理项目"));
+                } else {
+                    for it in items {
+                        let checked = self.clean_selected.contains(&it.id);
+                        let id_for_toggle = it.id.clone();
+                        let row = Row::new()
+                            .spacing(10)
+                            .align_y(Alignment::Center)
+                            .push(
+                                checkbox(checked).on_toggle(move |v| {
+                                    map_msg(StorageMsg::ToggleCleanItem(id_for_toggle.clone(), v))
+                                }),
+                            )
+                            .push(
+                                Column::new()
+                                    .spacing(2)
+                                    .width(Length::Fill)
+                                    .push(text::body(&it.name))
+                                    .push(text::caption(&it.desc)),
+                            )
+                            .push(text::body(format_bytes_binary(it.bytes)))
+                            .push(
+                                button::icon(icon::from_name("folder-open-symbolic"))
+                                    .extra_small()
+                                    .on_press(map_msg(StorageMsg::OpenPath(it.path.clone()))),
+                            );
+                        col = col.push(
+                            container(row)
+                                .class(cosmic::theme::Container::Card)
+                                .padding([10, 14])
+                                .width(Length::Fill),
+                        );
+                    }
+                }
+                col
+            };
+
+            list = list
+                .push(build_group(
+                    format!(
+                        "安全清理 · 零副作用（{} 项，{}）",
+                        green_items.len(),
+                        format_bytes_binary(green_total)
+                    ),
+                    SLICE_COLORS[3],
+                    green_items,
+                ))
+                .push(build_group(
+                    format!(
+                        "开发缓存与项目构建目录 · 可随时重建（{} 项，{}）",
+                        yellow_items.len(),
+                        format_bytes_binary(yellow_total)
+                    ),
+                    SLICE_COLORS[0],
+                    yellow_items,
+                ));
+        }
+
+        let mut col = Column::new().spacing(10).height(Length::Fill).push(summary_card);
+        if let Some(ref b) = self.clean_banner {
+            col = col.push(
+                container(text::caption(b))
+                    .class(cosmic::theme::Container::Card)
+                    .padding([8, 12])
+                    .width(Length::Fill),
+            );
+        }
+        col = col.push(scrollable(list).height(Length::Fill).width(Length::Fill));
+        col.into()
+    }
+
+    fn view_large_files<'a, M: Clone + 'static>(
+        &'a self,
+        map_msg: fn(StorageMsg) -> M,
+    ) -> Element<'a, M> {
+        let red_items: Vec<&CleanItem> = self
+            .clean_items
+            .iter()
+            .filter(|i| i.tier == CleanTier::Red)
+            .collect();
+        let red_total: u64 = red_items.iter().map(|i| i.bytes).sum();
+
+        let header_card = container(
+            Row::new()
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .push(color_dot_color(SLICE_COLORS[2]))
+                .push(
+                    Column::new()
+                        .spacing(2)
+                        .width(Length::Fill)
+                        .push(text::title4(format!(
+                            "大文件雷达（> 150 MB 真实占盘 Top {}，合计 {}）",
+                            red_items.len(),
+                            format_bytes_binary(red_total)
+                        )))
+                        .push(text::caption(
+                            "大文件绝不会自动删除：点击文件夹定位查看，或手动安全移入系统回收站",
+                        )),
+                ),
+        )
+        .class(cosmic::theme::Container::Card)
+        .padding(14)
+        .width(Length::Fill);
+
+        let mut list = Column::new().spacing(8).padding([2, 2]);
+        if self.clean_scanning {
+            list = list.push(container(text::caption("正在扫描主目录超大文件，请稍候…")).padding(24));
+        } else if red_items.is_empty() {
+            list = list.push(container(text::caption("主目录下没有超过 150 MB 的单个大文件")).padding(24));
+        } else {
+            for it in red_items {
+                let row = Row::new()
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .push(icon::from_name("document-open-symbolic").size(18))
+                    .push(
+                        Column::new()
+                            .spacing(2)
+                            .width(Length::Fill)
+                            .push(text::body(&it.name))
+                            .push(text::caption(&it.desc)),
+                    )
+                    .push(text::body(format_bytes_binary(it.bytes)))
+                    .push(
+                        button::standard("定位")
+                            .padding([4, 10])
+                            .on_press(map_msg(StorageMsg::OpenPath(it.path.clone()))),
+                    )
+                    .push(
+                        button::destructive("移入回收站")
+                            .padding([4, 10])
+                            .on_press(map_msg(StorageMsg::TrashLargeFile(it.id.clone()))),
+                    );
+                list = list.push(
+                    container(row)
+                        .class(cosmic::theme::Container::Card)
+                        .padding([10, 14])
+                        .width(Length::Fill),
+                );
+            }
+        }
+
+        let mut col = Column::new().spacing(10).height(Length::Fill).push(header_card);
+        if let Some(ref b) = self.clean_banner {
+            col = col.push(
+                container(text::caption(b))
+                    .class(cosmic::theme::Container::Card)
+                    .padding([8, 12])
+                    .width(Length::Fill),
+            );
+        }
+        col = col.push(scrollable(list).height(Length::Fill).width(Length::Fill));
+        col.into()
     }
 }
 
