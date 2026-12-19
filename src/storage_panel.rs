@@ -2,7 +2,7 @@
 
 use cosmic::iced::mouse;
 use cosmic::iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
-use cosmic::iced::{Alignment, Color, Length, Point, Rectangle, Renderer, Size, Task};
+use cosmic::iced::{Alignment, Border, Color, Length, Point, Rectangle, Renderer, Size, Task};
 use cosmic::widget::{button, checkbox, container, divider, icon, scrollable, text, Column, Row};
 use cosmic::Element;
 use std::collections::{HashMap, HashSet};
@@ -85,9 +85,11 @@ pub enum StorageMsg {
     CleanLoaded(Vec<CleanItem>),
     ToggleCleanItem(String, bool),
     SelectAllGreen,
+    ClearCleanSelection,
     RunCleanSelected,
     TrashLargeFile(String),
     CleanFinished(Result<String, String>),
+    DismissBanner,
     OpenPath(PathBuf),
     BackToFiles,
 }
@@ -475,6 +477,14 @@ impl StoragePanelState {
                 }
                 (Task::none(), None, false)
             }
+            StorageMsg::ClearCleanSelection => {
+                self.clean_selected.clear();
+                (Task::none(), None, false)
+            }
+            StorageMsg::DismissBanner => {
+                self.clean_banner = None;
+                (Task::none(), None, false)
+            }
             StorageMsg::RunCleanSelected => {
                 let ids: Vec<String> = self
                     .clean_items
@@ -616,104 +626,214 @@ impl StoragePanelState {
         } else {
             0.0
         };
+        let all_pct = (all_ratio * 100.0).round() as u32;
         let mem_ratio = if self.sys.mem_total > 0 {
             (self.sys.mem_used as f32 / self.sys.mem_total as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
+        let mem_pct = (mem_ratio * 100.0).round() as u32;
 
+        let cleanable_count = self
+            .clean_items
+            .iter()
+            .filter(|i| i.tier != CleanTier::Red)
+            .count();
+        let large_count = self
+            .clean_items
+            .iter()
+            .filter(|i| i.tier == CleanTier::Red)
+            .count();
+
+        let seg_btn = |icon_name: &'static str, label: String, t: StorageTab| {
+            let active = self.tab == t;
+            button::custom(
+                Row::new()
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .push(icon::from_name(icon_name).size(14))
+                    .push(text::caption(label)),
+            )
+            .padding([6, 13])
+            .class(if active {
+                cosmic::theme::Button::Suggested
+            } else {
+                cosmic::theme::Button::MenuItem
+            })
+            .on_press(map_msg(StorageMsg::SwitchTab(t)))
+        };
+
+        let segmented_tabs = container(
+            Row::new()
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .push(seg_btn(
+                    "drive-harddisk-symbolic",
+                    "磁盘总览".to_string(),
+                    StorageTab::Overview,
+                ))
+                .push(seg_btn(
+                    "edit-clear-all-symbolic",
+                    if cleanable_count > 0 {
+                        format!("智能清理 ({})", cleanable_count)
+                    } else {
+                        "智能清理".to_string()
+                    },
+                    StorageTab::SmartClean,
+                ))
+                .push(seg_btn(
+                    "find-location-symbolic",
+                    if large_count > 0 {
+                        format!("大文件雷达 ({})", large_count)
+                    } else {
+                        "大文件雷达".to_string()
+                    },
+                    StorageTab::LargeFiles,
+                )),
+        )
+        .padding(3)
+        .class(cosmic::theme::Container::Card);
+
+        // Unified compact top header with integrated segmented control
         let top_header = Row::new()
-            .spacing(10)
+            .spacing(12)
             .align_y(Alignment::Center)
             .push(icon::from_name("drive-harddisk-symbolic").size(22))
             .push(
                 Column::new()
                     .spacing(1)
-                    .width(Length::Fill)
-                    .push(text::title3("存储与系统总览"))
+                    .push(text::title3("存储与系统仪表盘"))
                     .push(text::caption(format!(
-                        "{} · 共挂载 {} 个存储卷",
+                        "{} · {} 个存储卷",
                         self.sys.hostname,
                         self.disks.len()
                     ))),
             )
+            .push(container(text::caption("")).width(Length::Fill))
+            .push(segmented_tabs)
             .push(
-                button::standard("刷新统计")
-                    .leading_icon(icon::from_name("view-refresh-symbolic"))
+                button::icon(icon::from_name("view-refresh-symbolic"))
                     .on_press(map_msg(StorageMsg::Refresh)),
             )
             .push(
-                button::suggested("返回文件")
+                button::standard("返回文件")
                     .leading_icon(icon::from_name("go-previous-symbolic"))
                     .on_press(map_msg(StorageMsg::BackToFiles)),
             );
 
-        let kpi_sys = container(
-            Column::new()
-                .spacing(6)
-                .push(
-                    Row::new()
-                        .spacing(6)
-                        .align_y(Alignment::Center)
-                        .push(icon::from_name("computer-symbolic").size(15))
-                        .push(text::caption("系统与处理器")),
-                )
-                .push(text::title4(&self.sys.os_name))
-                .push(text::caption(format!(
-                    "{} · {} 线程",
-                    self.sys.cpu_model, self.sys.cpu_cores
-                ))),
-        )
-        .class(cosmic::theme::Container::Card)
-        .padding(14)
-        .width(Length::Fill)
-        .height(Length::Fixed(104.0));
+        let disk_accent = if all_pct >= 85 { ACCENT_RED } else { ACCENT_GOLD };
+        let mem_accent = if mem_pct >= 85 { ACCENT_RED } else { ACCENT_CYAN };
 
-        let kpi_mem = container(
-            Column::new()
-                .spacing(6)
+        // Dashboard-style KPI cards with left accent bar + vivid metrics
+        let kpi_sys = tinted_card(
+            Row::new()
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .push(accent_strip_widget(ACCENT_VIOLET, 62.0))
                 .push(
-                    Row::new()
-                        .spacing(6)
-                        .align_y(Alignment::Center)
-                        .push(icon::from_name("preferences-system-symbolic").size(15))
-                        .push(text::caption("内存占用").width(Length::Fill))
-                        .push(text::caption(format!("{}%", (mem_ratio * 100.0).round() as u32))),
-                )
-                .push(text::title4(format!(
-                    "{} / {}",
-                    format_bytes_binary(self.sys.mem_used),
-                    format_bytes_binary(self.sys.mem_total)
-                )))
-                .push(colored_bar_widget(mem_ratio, SLICE_COLORS[1], 6.0)),
+                    Column::new()
+                        .spacing(4)
+                        .width(Length::Fill)
+                        .push(
+                            Row::new()
+                                .spacing(6)
+                                .align_y(Alignment::Center)
+                                .push(icon::from_name("computer-symbolic").size(14))
+                                .push(text::caption("系统与处理器").width(Length::Fill))
+                                .push(pill_badge(
+                                    format!("{} 线程", self.sys.cpu_cores),
+                                    ACCENT_VIOLET,
+                                )),
+                        )
+                        .push(text::title3(&self.sys.os_name))
+                        .push(text::caption(&self.sys.cpu_model)),
+                ),
+            ACCENT_VIOLET,
+            10.0,
         )
-        .class(cosmic::theme::Container::Card)
-        .padding(14)
+        .padding([12, 14])
         .width(Length::Fill)
-        .height(Length::Fixed(104.0));
+        .height(Length::Fixed(98.0));
 
-        let kpi_disk = container(
-            Column::new()
-                .spacing(6)
+        let kpi_mem = tinted_card(
+            Row::new()
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .push(accent_strip_widget(mem_accent, 62.0))
                 .push(
-                    Row::new()
-                        .spacing(6)
-                        .align_y(Alignment::Center)
-                        .push(icon::from_name("drive-harddisk-symbolic").size(15))
-                        .push(text::caption("全机磁盘总存储").width(Length::Fill))
-                        .push(text::caption(format!("{}%", (all_ratio * 100.0).round() as u32))),
-                )
-                .push(text::title4(format!(
-                    "可用 {} / {}",
-                    format_bytes_binary(avail_all),
-                    format_bytes_binary(total_all)
-                )))
-                .push(colored_bar_widget(all_ratio, SLICE_COLORS[0], 6.0)),
+                    Column::new()
+                        .spacing(5)
+                        .width(Length::Fill)
+                        .push(
+                            Row::new()
+                                .spacing(6)
+                                .align_y(Alignment::Center)
+                                .push(icon::from_name("preferences-system-symbolic").size(14))
+                                .push(text::caption("内存占用").width(Length::Fill))
+                                .push(pill_badge(format!("{}%", mem_pct), mem_accent)),
+                        )
+                        .push(
+                            Row::new()
+                                .spacing(6)
+                                .align_y(Alignment::End)
+                                .push(colored_text(
+                                    format_bytes_binary(self.sys.mem_used),
+                                    mem_accent,
+                                    20.0,
+                                ))
+                                .push(text::caption(format!(
+                                    "/ {}",
+                                    format_bytes_binary(self.sys.mem_total)
+                                ))),
+                        )
+                        .push(colored_bar_widget(mem_ratio, mem_accent, 8.0)),
+                ),
+            mem_accent,
+            10.0,
         )
-        .class(cosmic::theme::Container::Card)
-        .padding(14)
+        .padding([12, 14])
         .width(Length::Fill)
-        .height(Length::Fixed(104.0));
+        .height(Length::Fixed(98.0));
+
+        let kpi_disk = tinted_card(
+            Row::new()
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .push(accent_strip_widget(disk_accent, 62.0))
+                .push(
+                    Column::new()
+                        .spacing(5)
+                        .width(Length::Fill)
+                        .push(
+                            Row::new()
+                                .spacing(6)
+                                .align_y(Alignment::Center)
+                                .push(icon::from_name("drive-harddisk-symbolic").size(14))
+                                .push(text::caption("全机磁盘可用空间").width(Length::Fill))
+                                .push(pill_badge(format!("已用 {}%", all_pct), disk_accent)),
+                        )
+                        .push(
+                            Row::new()
+                                .spacing(6)
+                                .align_y(Alignment::End)
+                                .push(colored_text(
+                                    format_bytes_binary(avail_all),
+                                    disk_accent,
+                                    20.0,
+                                ))
+                                .push(text::caption(format!(
+                                    "可用 / 共 {}",
+                                    format_bytes_binary(total_all)
+                                ))),
+                        )
+                        .push(colored_bar_widget(all_ratio, disk_accent, 8.0)),
+                ),
+            disk_accent,
+            10.0,
+        )
+        .padding([12, 14])
+        .width(Length::Fill)
+        .height(Length::Fixed(98.0));
 
         let kpi_row = Row::new()
             .spacing(12)
@@ -721,46 +841,61 @@ impl StoragePanelState {
             .push(kpi_mem)
             .push(kpi_disk);
 
+        // Disk selector cards with active accent highlight
         let mut disk_tabs = Row::new().spacing(10).align_y(Alignment::Center);
         for d in &self.disks {
             let active = d.mount_point == self.selected_disk;
             let ratio = d.used_ratio();
             let pct = (ratio * 100.0).round() as u32;
             let bar_color = if pct >= 85 {
-                SLICE_COLORS[2]
+                ACCENT_RED
             } else if active {
-                SLICE_COLORS[0]
+                ACCENT_GOLD
             } else {
-                SLICE_COLORS[1]
+                ACCENT_CYAN
             };
 
             let card_inner = Column::new()
                 .spacing(5)
-                .width(Length::Fixed(190.0))
+                .width(Length::Fixed(204.0))
                 .push(
                     Row::new()
                         .spacing(6)
                         .align_y(Alignment::Center)
-                        .push(icon::from_name("drive-harddisk-symbolic").size(15))
+                        .push(color_dot_color(bar_color))
                         .push(text::body(&d.label).width(Length::Fill))
-                        .push(text::caption(format!("{}%", pct))),
+                        .push(pill_badge(format!("{}%", pct), bar_color)),
                 )
-                .push(colored_bar_widget(ratio, bar_color, 4.0))
-                .push(text::caption(format!(
-                    "{} · 剩 {}",
-                    d.fs_type,
-                    format_bytes_binary(d.avail)
-                )));
+                .push(colored_bar_widget(ratio, bar_color, 5.5))
+                .push(
+                    Row::new()
+                        .spacing(6)
+                        .push(text::caption(&d.fs_type).width(Length::Fill))
+                        .push(text::caption(format!(
+                            "剩 {} / {}",
+                            format_bytes_binary(d.avail),
+                            format_bytes_binary(d.total)
+                        ))),
+                );
 
             let btn = button::custom(card_inner)
-                .padding([10, 12])
+                .padding([9, 12])
                 .class(if active {
                     cosmic::theme::Button::Standard
                 } else {
                     cosmic::theme::Button::MenuItem
                 })
                 .on_press(map_msg(StorageMsg::SelectDisk(d.mount_point.clone())));
-            disk_tabs = disk_tabs.push(btn);
+
+            let wrapped: Element<'a, M> = if active {
+                tinted_card(btn, bar_color, 10.0).padding(1).into()
+            } else {
+                container(btn)
+                    .class(cosmic::theme::Container::Card)
+                    .padding(1)
+                    .into()
+            };
+            disk_tabs = disk_tabs.push(wrapped);
         }
 
         let current_disk = self
@@ -779,7 +914,7 @@ impl StoragePanelState {
                     .align_y(Alignment::Center)
                     .push(color_dot_color(color))
                     .push(text::caption(name).width(Length::Fill))
-                    .push(text::caption(format_bytes_binary(bytes)))
+                    .push(text::body(format_bytes_binary(bytes)))
             };
 
             let chart_card = container(
@@ -791,15 +926,16 @@ impl StoragePanelState {
                             .spacing(8)
                             .width(Length::Fill)
                             .align_y(Alignment::Center)
+                            .push(accent_strip_widget(ACCENT_GOLD, 18.0))
                             .push(text::title4(&disk.label).width(Length::Fill))
-                            .push(text::caption(&disk.fs_type)),
+                            .push(pill_badge(disk.fs_type.clone(), ACCENT_CYAN)),
                     )
                     .push(pie_chart_widget(disk, &self.disk_dirs))
                     .push(
                         Column::new()
                             .spacing(6)
                             .width(Length::Fill)
-                            .push(legend_row(SLICE_COLORS[0], "大目录合计", top_sum))
+                            .push(legend_row(SLICE_COLORS[0], "Top 6 大目录合计", top_sum))
                             .push(legend_row(OTHER_SLICE_COLOR, "系统 / 其他已用", other_used))
                             .push(legend_row(FREE_SLICE_COLOR, "可用剩余空间", disk.avail)),
                     )
@@ -811,20 +947,23 @@ impl StoragePanelState {
                     )))
                     .push(
                         button::suggested("打开该磁盘目录")
+                            .leading_icon(icon::from_name("folder-open-symbolic"))
                             .on_press(map_msg(StorageMsg::OpenPath(disk.mount_point.clone())))
                             .width(Length::Fill),
                     ),
             )
             .class(cosmic::theme::Container::Card)
             .padding(18)
-            .width(Length::Fixed(325.0))
+            .width(Length::Fixed(336.0))
             .height(Length::Fill);
 
             let mut dir_list = Column::new()
                 .spacing(6)
                 .push(
                     Row::new()
+                        .spacing(8)
                         .align_y(Alignment::Center)
+                        .push(accent_strip_widget(ACCENT_CYAN, 18.0))
                         .push(
                             text::title4(if disk.mount_point == StdPath::new("/") {
                                 "主目录空间占用排行"
@@ -833,18 +972,22 @@ impl StoragePanelState {
                             })
                             .width(Length::Fill),
                         )
-                        .push(text::caption("点击直达目录清理")),
+                        .push(text::caption("点击直达目录")),
                 )
                 .push(divider::horizontal::light());
 
             if self.scanning {
-                dir_list = dir_list.push(
-                    container(text::caption("正在后台统计大目录空间占用，请稍候…")).padding(16),
-                );
+                dir_list = dir_list.push(empty_state_view(
+                    "system-search-symbolic",
+                    "正在后台统计大目录空间占用",
+                    "统计完成后将按真实占盘体积从大到小排列",
+                ));
             } else if self.disk_dirs.is_empty() {
-                dir_list = dir_list.push(
-                    container(text::caption("暂无子目录占用数据")).padding(16),
-                );
+                dir_list = dir_list.push(empty_state_view(
+                    "folder-symbolic",
+                    "暂无子目录占用数据",
+                    "点击右上角刷新按钮重新扫描当前分区",
+                ));
             } else {
                 let max_bytes = self
                     .disk_dirs
@@ -871,9 +1014,9 @@ impl StoragePanelState {
                                     .push(icon::from_name("folder-symbolic").size(15))
                                     .push(text::body(&d.name).width(Length::Fill))
                                     .push(text::body(format_bytes_binary(d.bytes)))
-                                    .push(text::caption(format!("({:.1}%)", pct))),
+                                    .push(pill_badge(format!("{:.1}%", pct), slice_color)),
                             )
-                            .push(colored_bar_widget(bar_ratio, slice_color, 5.0)),
+                            .push(colored_bar_widget(bar_ratio, slice_color, 6.5)),
                     )
                     .width(Length::Fill)
                     .padding([9, 12])
@@ -896,26 +1039,12 @@ impl StoragePanelState {
                 .push(dirs_card)
                 .into()
         } else {
-            container(text::caption("未检测到磁盘信息")).padding(24).into()
+            empty_state_view(
+                "drive-harddisk-symbolic",
+                "未检测到磁盘信息",
+                "请点击右上角刷新按钮重试",
+            )
         };
-
-        let tab_btn = |label: &'static str, t: StorageTab| {
-            button::custom(text::caption(label))
-                .padding([6, 14])
-                .class(if self.tab == t {
-                    cosmic::theme::Button::Suggested
-                } else {
-                    cosmic::theme::Button::Standard
-                })
-                .on_press(map_msg(StorageMsg::SwitchTab(t)))
-        };
-
-        let sub_tabs = Row::new()
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .push(tab_btn("磁盘总览", StorageTab::Overview))
-            .push(tab_btn("智能清理", StorageTab::SmartClean))
-            .push(tab_btn("大文件雷达", StorageTab::LargeFiles));
 
         let body: Element<'a, M> = match self.tab {
             StorageTab::Overview => Column::new()
@@ -934,7 +1063,6 @@ impl StoragePanelState {
             .padding(16)
             .height(Length::Fill)
             .push(top_header)
-            .push(sub_tabs)
             .push(body);
 
         container(root).width(Length::Fill).height(Length::Fill).into()
@@ -957,6 +1085,8 @@ impl StoragePanelState {
 
         let green_total: u64 = green_items.iter().map(|i| i.bytes).sum();
         let yellow_total: u64 = yellow_items.iter().map(|i| i.bytes).sum();
+        let all_clean_total = green_total.saturating_add(yellow_total).max(1) as f32;
+
         let selected_bytes: u64 = self
             .clean_items
             .iter()
@@ -969,61 +1099,126 @@ impl StoragePanelState {
             .filter(|i| i.tier != CleanTier::Red && self.clean_selected.contains(&i.id))
             .count();
 
-        let summary_card = container(
-            Row::new()
-                .spacing(14)
-                .align_y(Alignment::Center)
+        let hero_accent = if selected_bytes > 0 {
+            ACCENT_GREEN
+        } else {
+            ACCENT_CYAN
+        };
+
+        let mut clean_action_btn = button::destructive(if self.clean_busy {
+            "清理中…".to_string()
+        } else {
+            format!("清理选中 ({})", selected_count)
+        })
+        .padding([8, 16]);
+        if selected_count > 0 && !self.clean_busy {
+            clean_action_btn = clean_action_btn.on_press(map_msg(StorageMsg::RunCleanSelected));
+        }
+
+        let summary_card = tinted_card(
+            Column::new()
+                .spacing(10)
                 .push(
-                    Column::new()
-                        .spacing(3)
-                        .width(Length::Fill)
-                        .push(text::caption("当前已勾选预计可释放空间"))
-                        .push(text::title2(format_bytes_binary(selected_bytes)))
-                        .push(text::caption(format!(
-                            "绿灯安全项共 {} · 黄灯开发缓存与构建产物共 {}",
-                            format_bytes_binary(green_total),
-                            format_bytes_binary(yellow_total)
-                        ))),
+                    Row::new()
+                        .spacing(14)
+                        .align_y(Alignment::Center)
+                        .push(accent_strip_widget(hero_accent, 54.0))
+                        .push(
+                            Column::new()
+                                .spacing(3)
+                                .width(Length::Fill)
+                                .push(text::caption("当前已勾选预计可释放空间"))
+                                .push(
+                                    Row::new()
+                                        .spacing(10)
+                                        .align_y(Alignment::Center)
+                                        .push(colored_text(
+                                            format_bytes_binary(selected_bytes),
+                                            hero_accent,
+                                            26.0,
+                                        ))
+                                        .push(pill_badge(
+                                            format!("绿灯安全 {}", format_bytes_binary(green_total)),
+                                            ACCENT_GREEN,
+                                        ))
+                                        .push(pill_badge(
+                                            format!("黄灯开发 {}", format_bytes_binary(yellow_total)),
+                                            ACCENT_AMBER,
+                                        )),
+                                ),
+                        )
+                        .push(
+                            button::standard("仅选安全项")
+                                .padding([7, 12])
+                                .on_press(map_msg(StorageMsg::SelectAllGreen)),
+                        )
+                        .push(
+                            button::standard("清空勾选")
+                                .padding([7, 12])
+                                .on_press(map_msg(StorageMsg::ClearCleanSelection)),
+                        )
+                        .push(clean_action_btn),
                 )
-                .push(
-                    button::standard("仅选安全项")
-                        .on_press(map_msg(StorageMsg::SelectAllGreen)),
-                )
-                .push(
-                    button::destructive(if self.clean_busy {
-                        "清理中…".to_string()
-                    } else {
-                        format!("清理选中 ({})", selected_count)
-                    })
-                    .on_press(map_msg(StorageMsg::RunCleanSelected)),
-                ),
+                .push(stacked_bar_widget(
+                    vec![
+                        (ACCENT_GREEN, green_total as f32 / all_clean_total),
+                        (ACCENT_AMBER, yellow_total as f32 / all_clean_total),
+                    ],
+                    8.0,
+                )),
+            hero_accent,
+            10.0,
         )
-        .class(cosmic::theme::Container::Card)
         .padding(16)
         .width(Length::Fill);
 
-        let mut list = Column::new().spacing(12).padding([2, 2]);
+        let mut list = Column::new().spacing(14).padding([2, 2]);
         if self.clean_scanning {
-            list = list.push(
-                container(text::caption("正在后台深度扫描缓存与项目构建产物，请稍候…")).padding(24),
-            );
+            list = list.push(empty_state_view(
+                "system-search-symbolic",
+                "正在后台深度扫描缓存与项目构建产物",
+                "正在统计 pacman 缓存、系统日志、开发依赖与 ~/projects 构建目录…",
+            ));
         } else {
-            let build_group = |title: String, dot_color: Color, items: Vec<&'a CleanItem>| {
-                let mut col = Column::new().spacing(6).push(
+            let build_group = |title: String,
+                               total_bytes: u64,
+                               accent: Color,
+                               items: Vec<&'a CleanItem>| {
+                let mut col = Column::new().spacing(7).push(
                     Row::new()
                         .spacing(8)
                         .align_y(Alignment::Center)
-                        .push(color_dot_color(dot_color))
-                        .push(text::title4(title)),
+                        .push(accent_strip_widget(accent, 18.0))
+                        .push(text::title4(title).width(Length::Fill))
+                        .push(pill_badge(format_bytes_binary(total_bytes), accent)),
                 );
                 if items.is_empty() {
-                    col = col.push(text::caption("当前无待清理项目"));
+                    col = col.push(
+                        container(text::caption("✓ 当前分组非常干净，暂无待清理项目"))
+                            .class(cosmic::theme::Container::Card)
+                            .padding([12, 16])
+                            .width(Length::Fill),
+                    );
                 } else {
+                    let max_b = items.iter().map(|i| i.bytes).max().unwrap_or(1).max(1) as f32;
                     for it in items {
                         let checked = self.clean_selected.contains(&it.id);
                         let id_for_toggle = it.id.clone();
+                        let ratio = (it.bytes as f32 / max_b).clamp(0.03, 1.0);
+
+                        let mut title_row = Row::new()
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .push(text::body(&it.name));
+                        if it.needs_sudo {
+                            title_row = title_row.push(pill_badge(
+                                "需管理员".to_string(),
+                                ACCENT_AMBER,
+                            ));
+                        }
+
                         let row = Row::new()
-                            .spacing(10)
+                            .spacing(12)
                             .align_y(Alignment::Center)
                             .push(
                                 checkbox(checked).on_toggle(move |v| {
@@ -1032,23 +1227,32 @@ impl StoragePanelState {
                             )
                             .push(
                                 Column::new()
-                                    .spacing(2)
+                                    .spacing(4)
                                     .width(Length::Fill)
-                                    .push(text::body(&it.name))
-                                    .push(text::caption(&it.desc)),
+                                    .push(title_row)
+                                    .push(text::caption(&it.desc))
+                                    .push(colored_bar_widget(ratio, accent, 5.0)),
                             )
-                            .push(text::body(format_bytes_binary(it.bytes)))
+                            .push(colored_text(format_bytes_binary(it.bytes), accent, 15.0))
                             .push(
                                 button::icon(icon::from_name("folder-open-symbolic"))
                                     .extra_small()
                                     .on_press(map_msg(StorageMsg::OpenPath(it.path.clone()))),
                             );
-                        col = col.push(
+
+                        let card: Element<'a, M> = if checked {
+                            tinted_card(row, accent, 8.0)
+                                .padding([10, 14])
+                                .width(Length::Fill)
+                                .into()
+                        } else {
                             container(row)
                                 .class(cosmic::theme::Container::Card)
                                 .padding([10, 14])
-                                .width(Length::Fill),
-                        );
+                                .width(Length::Fill)
+                                .into()
+                        };
+                        col = col.push(card);
                     }
                 }
                 col
@@ -1056,33 +1260,22 @@ impl StoragePanelState {
 
             list = list
                 .push(build_group(
-                    format!(
-                        "安全清理 · 零副作用（{} 项，{}）",
-                        green_items.len(),
-                        format_bytes_binary(green_total)
-                    ),
-                    SLICE_COLORS[3],
+                    format!("安全清理 · 零副作用（{} 项）", green_items.len()),
+                    green_total,
+                    ACCENT_GREEN,
                     green_items,
                 ))
                 .push(build_group(
-                    format!(
-                        "开发缓存与项目构建目录 · 可随时重建（{} 项，{}）",
-                        yellow_items.len(),
-                        format_bytes_binary(yellow_total)
-                    ),
-                    SLICE_COLORS[0],
+                    format!("开发缓存与项目构建目录 · 可随时重建（{} 项）", yellow_items.len()),
+                    yellow_total,
+                    ACCENT_AMBER,
                     yellow_items,
                 ));
         }
 
         let mut col = Column::new().spacing(10).height(Length::Fill).push(summary_card);
         if let Some(ref b) = self.clean_banner {
-            col = col.push(
-                container(text::caption(b))
-                    .class(cosmic::theme::Container::Card)
-                    .padding([8, 12])
-                    .width(Length::Fill),
-            );
+            col = col.push(semantic_banner(b.clone(), map_msg(StorageMsg::DismissBanner)));
         }
         col = col.push(scrollable(list).height(Length::Fill).width(Length::Fill));
         col.into()
@@ -1099,56 +1292,79 @@ impl StoragePanelState {
             .collect();
         let red_total: u64 = red_items.iter().map(|i| i.bytes).sum();
 
-        let header_card = container(
+        let header_card = tinted_card(
             Row::new()
                 .spacing(12)
                 .align_y(Alignment::Center)
-                .push(color_dot_color(SLICE_COLORS[2]))
+                .push(accent_strip_widget(ACCENT_RED, 44.0))
                 .push(
                     Column::new()
-                        .spacing(2)
+                        .spacing(3)
                         .width(Length::Fill)
-                        .push(text::title4(format!(
-                            "大文件雷达（> 150 MB 真实占盘 Top {}，合计 {}）",
-                            red_items.len(),
-                            format_bytes_binary(red_total)
-                        )))
+                        .push(
+                            Row::new()
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .push(text::title4(format!(
+                                    "大文件雷达 · Top {}",
+                                    red_items.len()
+                                )))
+                                .push(pill_badge("> 150 MB 真实占盘".to_string(), ACCENT_RED)),
+                        )
                         .push(text::caption(
-                            "大文件绝不会自动删除：点击文件夹定位查看，或手动安全移入系统回收站",
+                            "绝不会自动删除任何大文件：可定位所在目录检查，或单条安全移入系统回收站",
                         )),
-                ),
+                )
+                .push(colored_text(
+                    format_bytes_binary(red_total),
+                    ACCENT_RED,
+                    22.0,
+                )),
+            ACCENT_RED,
+            10.0,
         )
-        .class(cosmic::theme::Container::Card)
-        .padding(14)
+        .padding([12, 16])
         .width(Length::Fill);
 
         let mut list = Column::new().spacing(8).padding([2, 2]);
         if self.clean_scanning {
-            list = list.push(container(text::caption("正在扫描主目录超大文件，请稍候…")).padding(24));
+            list = list.push(empty_state_view(
+                "find-location-symbolic",
+                "正在扫描主目录超大文件",
+                "正在按实际磁盘块占用排查 > 150 MB 的文件…",
+            ));
         } else if red_items.is_empty() {
-            list = list.push(container(text::caption("主目录下没有超过 150 MB 的单个大文件")).padding(24));
+            list = list.push(empty_state_view(
+                "emblem-ok-symbolic",
+                "主目录下没有超过 150 MB 的单个大文件",
+                "空间非常健康，暂无需人工排查",
+            ));
         } else {
+            let max_b = red_items.iter().map(|i| i.bytes).max().unwrap_or(1).max(1) as f32;
             for it in red_items {
+                let ratio = (it.bytes as f32 / max_b).clamp(0.04, 1.0);
+                let icon_name = large_file_icon(&it.name);
                 let row = Row::new()
-                    .spacing(10)
+                    .spacing(12)
                     .align_y(Alignment::Center)
-                    .push(icon::from_name("document-open-symbolic").size(18))
+                    .push(icon::from_name(icon_name).size(22))
                     .push(
                         Column::new()
-                            .spacing(2)
+                            .spacing(4)
                             .width(Length::Fill)
                             .push(text::body(&it.name))
-                            .push(text::caption(&it.desc)),
+                            .push(text::caption(&it.desc))
+                            .push(colored_bar_widget(ratio, ACCENT_RED, 5.5)),
                     )
-                    .push(text::body(format_bytes_binary(it.bytes)))
+                    .push(colored_text(format_bytes_binary(it.bytes), ACCENT_RED, 15.0))
                     .push(
                         button::standard("定位")
-                            .padding([4, 10])
+                            .padding([5, 10])
                             .on_press(map_msg(StorageMsg::OpenPath(it.path.clone()))),
                     )
                     .push(
                         button::destructive("移入回收站")
-                            .padding([4, 10])
+                            .padding([5, 10])
                             .on_press(map_msg(StorageMsg::TrashLargeFile(it.id.clone()))),
                     );
                 list = list.push(
@@ -1162,28 +1378,244 @@ impl StoragePanelState {
 
         let mut col = Column::new().spacing(10).height(Length::Fill).push(header_card);
         if let Some(ref b) = self.clean_banner {
-            col = col.push(
-                container(text::caption(b))
-                    .class(cosmic::theme::Container::Card)
-                    .padding([8, 12])
-                    .width(Length::Fill),
-            );
+            col = col.push(semantic_banner(b.clone(), map_msg(StorageMsg::DismissBanner)));
         }
         col = col.push(scrollable(list).height(Length::Fill).width(Length::Fill));
         col.into()
     }
 }
 
+fn large_file_icon(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    if lower.ends_with(".mp4")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".avi")
+        || lower.ends_with(".webm")
+    {
+        "video-x-generic-symbolic"
+    } else if lower.ends_with(".zip")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".zst")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".rar")
+        || lower.ends_with(".xz")
+    {
+        "package-x-generic-symbolic"
+    } else if lower.ends_with(".iso")
+        || lower.ends_with(".img")
+        || lower.ends_with(".qcow2")
+        || lower.ends_with(".vdi")
+        || lower.ends_with(".vmdk")
+    {
+        "drive-optical-symbolic"
+    } else if lower.ends_with(".gguf")
+        || lower.ends_with(".safetensors")
+        || lower.ends_with(".pt")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".onnx")
+    {
+        "application-x-executable-symbolic"
+    } else {
+        "document-open-symbolic"
+    }
+}
+
+pub const ACCENT_GOLD: Color = Color::from_rgb(0.95, 0.76, 0.36);
+pub const ACCENT_CYAN: Color = Color::from_rgb(0.32, 0.78, 0.96);
+pub const ACCENT_GREEN: Color = Color::from_rgb(0.35, 0.84, 0.56);
+pub const ACCENT_AMBER: Color = Color::from_rgb(0.96, 0.65, 0.28);
+pub const ACCENT_RED: Color = Color::from_rgb(0.95, 0.44, 0.44);
+pub const ACCENT_VIOLET: Color = Color::from_rgb(0.72, 0.55, 0.95);
+
 pub const SLICE_COLORS: [Color; 8] = [
-    Color::from_rgb(0.87, 0.73, 0.44), // Warm Gold
-    Color::from_rgb(0.36, 0.76, 0.90), // Sky Cyan
-    Color::from_rgb(0.92, 0.48, 0.45), // Coral Red
-    Color::from_rgb(0.46, 0.80, 0.56), // Emerald Green
-    Color::from_rgb(0.71, 0.56, 0.90), // Soft Violet
-    Color::from_rgb(0.94, 0.66, 0.32), // Amber Orange
+    ACCENT_GOLD,
+    ACCENT_CYAN,
+    ACCENT_RED,
+    ACCENT_GREEN,
+    ACCENT_VIOLET,
+    ACCENT_AMBER,
     Color::from_rgb(0.35, 0.78, 0.72), // Mint Teal
     Color::from_rgb(0.86, 0.55, 0.72), // Rose Pink
 ];
+
+pub fn colored_text<'a, M: 'a>(content: String, color: Color, size: f32) -> Element<'a, M> {
+    text(content)
+        .size(size)
+        .class(cosmic::theme::Text::Color(color))
+        .into()
+}
+
+pub fn pill_badge<'a, M: 'a>(label: String, color: Color) -> Element<'a, M> {
+    container(
+        text::caption(label).class(cosmic::theme::Text::Color(color)),
+    )
+    .padding([2, 8])
+    .style(move |_theme| container::Style {
+        background: Some(Color::from_rgba(color.r, color.g, color.b, 0.15).into()),
+        border: Border {
+            color: Color::from_rgba(color.r, color.g, color.b, 0.42),
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+pub fn tinted_card<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    accent: Color,
+    radius: f32,
+) -> cosmic::widget::Container<'a, M, cosmic::Theme> {
+    container(content).style(move |theme: &cosmic::Theme| {
+        let c = theme.cosmic();
+        let bg: Color = c.primary_container_color().into();
+        container::Style {
+            background: Some(bg.into()),
+            border: Border {
+                color: Color::from_rgba(accent.r, accent.g, accent.b, 0.32),
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..Default::default()
+        }
+    })
+}
+
+pub fn semantic_banner<'a, M: Clone + 'static>(
+    msg: String,
+    on_dismiss: M,
+) -> Element<'a, M> {
+    let accent = if msg.contains('⚠') || msg.contains("失败") || msg.contains("错误") {
+        ACCENT_RED
+    } else if msg.contains('✓') || msg.contains("完成") {
+        ACCENT_GREEN
+    } else {
+        ACCENT_CYAN
+    };
+    tinted_card(
+        Row::new()
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .push(accent_strip_widget(accent, 18.0))
+            .push(text::caption(msg).width(Length::Fill))
+            .push(
+                button::icon(icon::from_name("window-close-symbolic"))
+                    .extra_small()
+                    .on_press(on_dismiss),
+            ),
+        accent,
+        8.0,
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .into()
+}
+
+pub fn empty_state_view<'a, M: 'static>(
+    icon_name: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+) -> Element<'a, M> {
+    container(
+        Column::new()
+            .spacing(8)
+            .align_x(Alignment::Center)
+            .push(icon::from_name(icon_name).size(36))
+            .push(text::title4(title))
+            .push(text::caption(subtitle)),
+    )
+    .width(Length::Fill)
+    .padding([40, 24])
+    .align_x(Alignment::Center)
+    .into()
+}
+
+pub struct AccentStrip {
+    pub color: Color,
+}
+
+impl<Message> canvas::Program<Message, cosmic::Theme, Renderer> for AccentStrip {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &cosmic::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let r = (bounds.width * 0.5).max(1.5);
+        let p = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), r.into());
+        frame.fill(&p, self.color);
+        vec![frame.into_geometry()]
+    }
+}
+
+pub fn accent_strip_widget<'a, Message: 'a>(color: Color, height: f32) -> Element<'a, Message> {
+    Canvas::new(AccentStrip { color })
+        .width(Length::Fixed(4.0))
+        .height(Length::Fixed(height))
+        .into()
+}
+
+pub struct StackedBar {
+    pub segments: Vec<(Color, f32)>,
+}
+
+impl<Message> canvas::Program<Message, cosmic::Theme, Renderer> for StackedBar {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &cosmic::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let r = (bounds.height * 0.5).max(2.0);
+        let bg = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), r.into());
+        frame.fill(&bg, Color::from_rgba(1.0, 1.0, 1.0, 0.08));
+
+        let gap = 2.0_f32;
+        let mut x = 0.0_f32;
+        for &(color, ratio) in &self.segments {
+            if ratio <= 0.005 {
+                continue;
+            }
+            let w = (bounds.width * ratio.clamp(0.0, 1.0) - gap).max(bounds.height);
+            let avail_w = (bounds.width - x).max(0.0);
+            if avail_w <= 1.0 {
+                break;
+            }
+            let draw_w = w.min(avail_w);
+            let seg = Path::rounded_rectangle(
+                Point::new(x, 0.0),
+                Size::new(draw_w, bounds.height),
+                r.into(),
+            );
+            frame.fill(&seg, color);
+            x += draw_w + gap;
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+pub fn stacked_bar_widget<'a, Message: 'a>(
+    segments: Vec<(Color, f32)>,
+    height: f32,
+) -> Element<'a, Message> {
+    Canvas::new(StackedBar { segments })
+        .width(Length::Fill)
+        .height(Length::Fixed(height))
+        .into()
+}
 
 pub const OTHER_SLICE_COLOR: Color = Color::from_rgba(0.72, 0.66, 0.54, 0.55);
 pub const FREE_SLICE_COLOR: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.10);

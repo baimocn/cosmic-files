@@ -3,8 +3,12 @@
 // ~/.local/opt + ~/opt + ~/Applications + Flatpak + Pacman coverage,
 // protected system packages, residual config cleanup, and terminal fallback.
 
-use crate::storage_panel::format_bytes_binary;
-use cosmic::iced::{Alignment, Length, Task};
+use crate::storage_panel::{
+    accent_strip_widget, colored_bar_widget, colored_text, empty_state_view, format_bytes_binary,
+    pill_badge, semantic_banner, stacked_bar_widget, tinted_card, ACCENT_AMBER, ACCENT_CYAN,
+    ACCENT_GOLD, ACCENT_GREEN, ACCENT_VIOLET,
+};
+use cosmic::iced::{Alignment, Color, Length, Task};
 use cosmic::widget::{
     button, checkbox, container, divider, icon, scrollable, text, text_input, Column, Row,
 };
@@ -47,6 +51,16 @@ impl AppSource {
                 | AppSource::Portable
                 | AppSource::SystemOpt
         )
+    }
+
+    pub fn accent_color(self) -> Color {
+        match self {
+            AppSource::DesktopPacman => ACCENT_CYAN,
+            AppSource::Flatpak => ACCENT_GREEN,
+            AppSource::AppImage | AppSource::Portable => ACCENT_VIOLET,
+            AppSource::SystemOpt => ACCENT_AMBER,
+            AppSource::PacmanPkg | AppSource::LocalBin => ACCENT_GOLD,
+        }
     }
 }
 
@@ -97,6 +111,7 @@ pub enum AppMgrMsg {
     UninstallInTerminal(String),
     UpdateInTerminal(String),
     UninstallDone(String, Result<String, String>),
+    DismissBanner,
     OpenLocation(PathBuf),
     BackToFiles,
 }
@@ -253,6 +268,10 @@ impl AppManagerState {
                         self.status_banner = Some((true, err));
                     }
                 }
+                (Task::none(), None, false)
+            }
+            AppMgrMsg::DismissBanner => {
+                self.status_banner = None;
                 (Task::none(), None, false)
             }
             AppMgrMsg::OpenLocation(p) => (Task::none(), Some(p), false),
@@ -452,6 +471,158 @@ impl AppManagerState {
         }
 
         let total_shown_bytes: u64 = filtered.iter().map(|a| a.size_bytes).sum();
+        let max_shown_bytes: f32 = filtered
+            .iter()
+            .map(|a| a.size_bytes)
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
+
+        // Storage share breakdown for Dashboard stacked bar
+        let bytes_pacman: u64 = filtered
+            .iter()
+            .filter(|a| matches!(a.source, AppSource::DesktopPacman | AppSource::PacmanPkg))
+            .map(|a| a.size_bytes)
+            .sum();
+        let bytes_flatpak: u64 = filtered
+            .iter()
+            .filter(|a| a.source == AppSource::Flatpak)
+            .map(|a| a.size_bytes)
+            .sum();
+        let bytes_portable: u64 = filtered
+            .iter()
+            .filter(|a| matches!(a.source, AppSource::AppImage | AppSource::Portable))
+            .map(|a| a.size_bytes)
+            .sum();
+        let bytes_opt: u64 = filtered
+            .iter()
+            .filter(|a| matches!(a.source, AppSource::SystemOpt | AppSource::LocalBin))
+            .map(|a| a.size_bytes)
+            .sum();
+        let denom = total_shown_bytes.max(1) as f32;
+
+        let kpi_apps = tinted_card(
+            Row::new()
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .push(accent_strip_widget(ACCENT_VIOLET, 44.0))
+                .push(
+                    Column::new()
+                        .spacing(2)
+                        .width(Length::Fill)
+                        .push(text::caption("已装桌面应用"))
+                        .push(
+                            Row::new()
+                                .spacing(8)
+                                .align_y(Alignment::Center)
+                                .push(colored_text(
+                                    format!("{} 个", count_desktop),
+                                    ACCENT_VIOLET,
+                                    20.0,
+                                ))
+                                .push(text::caption(format!(
+                                    "Flatpak {} · 第三方 {}",
+                                    count_flatpak, count_portable
+                                ))),
+                        ),
+                ),
+            ACCENT_VIOLET,
+            10.0,
+        )
+        .padding([10, 14])
+        .width(Length::Fill);
+
+        let upd_accent = if count_updatable > 0 {
+            ACCENT_GREEN
+        } else {
+            ACCENT_CYAN
+        };
+        let kpi_updates = button::custom(
+            tinted_card(
+                Row::new()
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .push(accent_strip_widget(upd_accent, 44.0))
+                    .push(
+                        Column::new()
+                            .spacing(2)
+                            .width(Length::Fill)
+                            .push(text::caption("可更新应用（点击筛选）"))
+                            .push(
+                                Row::new()
+                                    .spacing(8)
+                                    .align_y(Alignment::Center)
+                                    .push(colored_text(
+                                        if count_updatable > 0 {
+                                            format!("{} 项可升级", count_updatable)
+                                        } else {
+                                            "全部最新".to_string()
+                                        },
+                                        upd_accent,
+                                        20.0,
+                                    ))
+                                    .push(pill_badge(
+                                        if count_updatable > 0 {
+                                            "立即查看".to_string()
+                                        } else {
+                                            "✓ 正常".to_string()
+                                        },
+                                        upd_accent,
+                                    )),
+                            ),
+                    ),
+                upd_accent,
+                10.0,
+            )
+            .padding([10, 14])
+            .width(Length::Fill),
+        )
+        .padding(0)
+        .class(cosmic::theme::Button::Text)
+        .width(Length::Fill)
+        .on_press(map_msg(AppMgrMsg::FilterChanged(AppFilter::Updatable)));
+
+        let kpi_size = tinted_card(
+            Row::new()
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .push(accent_strip_widget(ACCENT_GOLD, 44.0))
+                .push(
+                    Column::new()
+                        .spacing(4)
+                        .width(Length::Fill)
+                        .push(
+                            Row::new()
+                                .spacing(6)
+                                .align_y(Alignment::Center)
+                                .push(text::caption("当前视图占用").width(Length::Fill))
+                                .push(colored_text(
+                                    format_bytes_binary(total_shown_bytes),
+                                    ACCENT_GOLD,
+                                    17.0,
+                                )),
+                        )
+                        .push(stacked_bar_widget(
+                            vec![
+                                (ACCENT_CYAN, bytes_pacman as f32 / denom),
+                                (ACCENT_GREEN, bytes_flatpak as f32 / denom),
+                                (ACCENT_VIOLET, bytes_portable as f32 / denom),
+                                (ACCENT_AMBER, bytes_opt as f32 / denom),
+                            ],
+                            7.0,
+                        )),
+                ),
+            ACCENT_GOLD,
+            10.0,
+        )
+        .padding([10, 14])
+        .width(Length::Fill);
+
+        let kpi_strip = Row::new()
+            .spacing(12)
+            .push(kpi_apps)
+            .push(kpi_updates)
+            .push(kpi_size);
 
         let mut grid = Column::new().spacing(10).padding([4, 2]);
         for chunk in filtered.iter().take(160).collect::<Vec<_>>().chunks(2) {
@@ -459,6 +630,8 @@ impl AppManagerState {
             for app in chunk {
                 let confirming = self.confirm_id.as_deref() == Some(app.id.as_str());
                 let is_busy = self.busy_id.as_deref() == Some(app.id.as_str());
+                let src_accent = app.source.accent_color();
+                let size_ratio = (app.size_bytes as f32 / max_shown_bytes).clamp(0.03, 1.0);
 
                 let mut right_actions = Row::new().spacing(6).align_y(Alignment::Center);
                 if let Some(ref dir) = app.install_dir {
@@ -472,23 +645,22 @@ impl AppManagerState {
                 if app.update_hint.is_some() && !confirming && !is_busy {
                     right_actions = right_actions.push(
                         button::suggested("更新")
-                            .padding([5, 10])
+                            .padding([5, 11])
                             .on_press(map_msg(AppMgrMsg::UpdateInTerminal(app.id.clone()))),
                     );
                 }
 
                 if app.protected {
-                    right_actions = right_actions.push(
-                        container(text::caption("系统保护"))
-                            .padding([4, 8])
-                            .class(cosmic::theme::Container::Primary),
-                    );
+                    right_actions = right_actions.push(pill_badge(
+                        "系统保护".to_string(),
+                        ACCENT_VIOLET,
+                    ));
                 } else if is_busy {
                     right_actions = right_actions.push(text::caption("卸载中…"));
                 } else if !confirming {
                     right_actions = right_actions.push(
                         button::standard("卸载")
-                            .padding([5, 12])
+                            .padding([5, 11])
                             .on_press(map_msg(AppMgrMsg::RequestUninstall(app.id.clone()))),
                     );
                 }
@@ -499,19 +671,22 @@ impl AppManagerState {
                     "未知体积".to_string()
                 };
 
-                let mut info_col = Column::new()
-                    .spacing(2)
+                let mut meta_row = Row::new()
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .push(pill_badge(app.source.badge().to_string(), src_accent))
+                    .push(colored_text(size_text, src_accent, 13.0));
+                if let Some(ref hint) = app.update_hint {
+                    meta_row = meta_row.push(pill_badge(format!("⬆ {}", hint), ACCENT_GREEN));
+                }
+
+                let info_col = Column::new()
+                    .spacing(4)
                     .width(Length::Fill)
                     .push(text::body(&app.name))
-                    .push(text::caption(format!(
-                        "{} · {}",
-                        app.source.badge(),
-                        size_text
-                    )))
-                    .push(text::caption(&app.subtitle));
-                if let Some(ref hint) = app.update_hint {
-                    info_col = info_col.push(text::caption(format!("⬆ {}", hint)));
-                }
+                    .push(meta_row)
+                    .push(text::caption(&app.subtitle))
+                    .push(colored_bar_widget(size_ratio, src_accent, 4.5));
 
                 let top_row = Row::new()
                     .spacing(12)
@@ -581,10 +756,18 @@ impl AppManagerState {
                     card_col = card_col.push(confirm_box);
                 }
 
-                let card = container(card_col)
-                    .class(cosmic::theme::Container::Card)
-                    .padding([12, 14])
-                    .width(Length::Fill);
+                let card: Element<'a, M> = if app.update_hint.is_some() {
+                    tinted_card(card_col, ACCENT_GREEN, 10.0)
+                        .padding([12, 14])
+                        .width(Length::Fill)
+                        .into()
+                } else {
+                    container(card_col)
+                        .class(cosmic::theme::Container::Card)
+                        .padding([12, 14])
+                        .width(Length::Fill)
+                        .into()
+                };
 
                 r = r.push(card);
             }
@@ -595,9 +778,29 @@ impl AppManagerState {
         }
 
         if self.scanning {
-            grid = grid.push(container(text::caption("正在扫描全机已装应用与体积，请稍候…")).padding(24));
+            grid = grid.push(empty_state_view(
+                "system-search-symbolic",
+                "正在扫描全机已装应用与可用更新",
+                "正在并发检测 pacman / AUR / Flatpak / Electron / GitHub 协议…",
+            ));
         } else if filtered.is_empty() {
-            grid = grid.push(container(text::caption("当前分类下没有匹配的应用")).padding(24));
+            grid = grid.push(empty_state_view(
+                if self.filter == AppFilter::Updatable {
+                    "emblem-ok-symbolic"
+                } else {
+                    "system-software-install-symbolic"
+                },
+                if self.filter == AppFilter::Updatable {
+                    "所有受支持协议的应用均已是最新版本"
+                } else {
+                    "当前分类下没有匹配的应用"
+                },
+                if self.filter == AppFilter::Updatable {
+                    "可点击右上角刷新按钮重新联网检查更新"
+                } else {
+                    "尝试切换分类标签或清空搜索关键词"
+                },
+            ));
         }
 
         let header = Row::new()
@@ -616,7 +819,7 @@ impl AppManagerState {
                     ))),
             )
             .push(
-                button::suggested("返回文件")
+                button::standard("返回文件")
                     .leading_icon(icon::from_name("go-previous-symbolic"))
                     .on_press(map_msg(AppMgrMsg::BackToFiles)),
             );
@@ -626,16 +829,15 @@ impl AppManagerState {
             .padding(16)
             .height(Length::Fill)
             .push(header)
+            .push(kpi_strip)
             .push(toolbar_row);
 
         if let Some((is_err, ref banner)) = self.status_banner {
             let prefix = if is_err { "⚠ " } else { "✓ " };
-            root = root.push(
-                container(text::caption(format!("{}{}", prefix, banner)))
-                    .class(cosmic::theme::Container::Card)
-                    .padding([8, 12])
-                    .width(Length::Fill),
-            );
+            root = root.push(semantic_banner(
+                format!("{}{}", prefix, banner),
+                map_msg(AppMgrMsg::DismissBanner),
+            ));
         }
 
         root = root
