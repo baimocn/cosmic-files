@@ -79,6 +79,8 @@ pub struct InstalledApp {
     pub residual_dirs: Vec<PathBuf>,
     pub protected: bool,
     pub update_hint: Option<String>,
+    pub pending_deb: Option<PathBuf>,
+    pub launch_bin: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -468,10 +470,10 @@ impl AppManagerState {
                 }
 
                 if app.update_hint.is_some()
-                    && matches!(
+                    && (matches!(
                         app.source,
                         AppSource::DesktopPacman | AppSource::PacmanPkg | AppSource::Flatpak
-                    )
+                    ) || app.pending_deb.is_some())
                     && !confirming
                     && !is_busy
                 {
@@ -1060,6 +1062,8 @@ fn scan_pacman_apps(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                     residual_dirs: res_dirs,
                     protected: is_protected_pkg(name),
                     update_hint,
+                    pending_deb: None,
+                    launch_bin: None,
                 });
             } else if explicit_pkgs.contains(name.as_str()) {
                 apps.push(InstalledApp {
@@ -1074,6 +1078,8 @@ fn scan_pacman_apps(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                     residual_dirs: Vec::new(),
                     protected: is_protected_pkg(name),
                     update_hint,
+                    pending_deb: None,
+                    launch_bin: None,
                 });
             }
             name.clear();
@@ -1140,10 +1146,46 @@ fn scan_flatpak(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                 residual_dirs: Vec::new(),
                 protected: false,
                 update_hint: updates.get(&id).cloned(),
+                pending_deb: None,
+                launch_bin: None,
             });
         }
     }
     apps
+}
+
+/// Detect pending Electron `.deb` update cached by `electron-updater` via `resources/app-update.yml`.
+fn detect_pending_deb_update(app_dir: &Path) -> Option<(PathBuf, String)> {
+    let yml = fs::read_to_string(app_dir.join("resources/app-update.yml")).ok()?;
+    let mut cache_dir_name = None;
+    for line in yml.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("updaterCacheDirName:") {
+            let val = rest.trim().trim_matches('\'').trim_matches('"').trim();
+            if !val.is_empty() {
+                cache_dir_name = Some(val.to_string());
+                break;
+            }
+        }
+    }
+    let cache_name = cache_dir_name?;
+    let pending_dir = crate::home_dir().join(".cache").join(cache_name).join("pending");
+    let rd = fs::read_dir(&pending_dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("deb") {
+            let fname = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "新版 .deb".to_string());
+            let label = fname
+                .trim_end_matches(".deb")
+                .trim_end_matches("-amd64")
+                .to_string();
+            return Some((p, format!("待安装更新 → {}", label)));
+        }
+    }
+    None
 }
 
 fn is_backup_dir_name(raw: &str) -> bool {
@@ -1202,6 +1244,8 @@ fn scan_system_opt_apps(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
             residual_dirs: res_dirs,
             protected: false,
             update_hint: None,
+            pending_deb: None,
+            launch_bin: Some(matched.exec_bin.clone()),
         });
     }
     apps
@@ -1255,6 +1299,8 @@ fn scan_portable_and_appimages(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                 residual_dirs: res_dirs,
                 protected: false,
                 update_hint: None,
+                pending_deb: None,
+                launch_bin: None,
             });
         }
     }
@@ -1280,6 +1326,10 @@ fn scan_portable_and_appimages(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                 let matched = find_matching_desktop(desktops, &path, &raw);
                 let display = matched.map(|m| m.name.clone()).unwrap_or_else(|| raw.clone());
                 let res_dirs = detect_residual_dirs(&display, &raw);
+                let (pending_deb, update_hint) = match detect_pending_deb_update(&path) {
+                    Some((deb_p, hint)) => (Some(deb_p), Some(hint)),
+                    None => (None, None),
+                };
                 apps.push(InstalledApp {
                     name: display,
                     id: path.to_string_lossy().to_string(),
@@ -1291,7 +1341,9 @@ fn scan_portable_and_appimages(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                     install_dir: Some(path),
                     residual_dirs: res_dirs,
                     protected: false,
-                    update_hint: None,
+                    update_hint,
+                    pending_deb,
+                    launch_bin: matched.map(|m| m.exec_bin.clone()),
                 });
             }
         }
@@ -1316,6 +1368,8 @@ fn scan_portable_and_appimages(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
                     residual_dirs: res_dirs,
                     protected: false,
                     update_hint: None,
+                    pending_deb: None,
+                    launch_bin: Some(d.exec_bin.clone()),
                 });
             }
         }
@@ -1367,6 +1421,8 @@ fn scan_local_bins(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
             residual_dirs: Vec::new(),
             protected: raw == "cosmic-files" || raw.starts_with("cosmic-ime"),
             update_hint: None,
+            pending_deb: None,
+            launch_bin: None,
         });
     }
     apps
@@ -1417,20 +1473,35 @@ fn trash_path(p: &Path) -> Result<(), String> {
 fn launch_terminal_update(app: &InstalledApp) {
     let safe_name = app.name.replace('\'', "");
     let safe_id = app.id.replace('\'', "");
-    let script = match app.source {
-        AppSource::Flatpak => format!(
-            "echo '=== 更新 Flatpak 应用：{} ({}) ==='; \
-             flatpak update {}; \
-             echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
-            safe_name, safe_id, safe_id
-        ),
-        _ => format!(
-            "echo '=== 更新系统软件包：{} ({}) ==='; \
-             echo '提示：为避免 Arch 半更新依赖冲突，将执行完整同步升级 (pacman -Syu)'; \
-             sudo pacman -Syu; \
-             echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
-            safe_name, safe_id
-        ),
+    let script = if let Some(ref deb) = app.pending_deb {
+        let deb_str = deb.to_string_lossy().replace('\'', "");
+        let launch_str = app
+            .launch_bin
+            .as_deref()
+            .unwrap_or("")
+            .replace('\'', "");
+        format!(
+            "echo '=== 更新绿色版 Electron 应用：{} ==='; \
+             ~/.local/bin/deb-app-update '{}' '{}' '{}'; \
+             echo ''; echo '按回车关闭窗口...'; read -r",
+            safe_name, safe_id, deb_str, launch_str
+        )
+    } else {
+        match app.source {
+            AppSource::Flatpak => format!(
+                "echo '=== 更新 Flatpak 应用：{} ({}) ==='; \
+                 flatpak update {}; \
+                 echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
+                safe_name, safe_id, safe_id
+            ),
+            _ => format!(
+                "echo '=== 更新系统软件包：{} ({}) ==='; \
+                 echo '提示：为避免 Arch 半更新依赖冲突，将执行完整同步升级 (pacman -Syu)'; \
+                 sudo pacman -Syu; \
+                 echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
+                safe_name, safe_id
+            ),
+        }
     };
     let _ = Command::new("cosmic-term")
         .args(["-e", "bash", "-lc", &script])
