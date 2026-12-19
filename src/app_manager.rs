@@ -469,14 +469,7 @@ impl AppManagerState {
                     );
                 }
 
-                if app.update_hint.is_some()
-                    && (matches!(
-                        app.source,
-                        AppSource::DesktopPacman | AppSource::PacmanPkg | AppSource::Flatpak
-                    ) || app.pending_deb.is_some())
-                    && !confirming
-                    && !is_busy
-                {
+                if app.update_hint.is_some() && !confirming && !is_busy {
                     right_actions = right_actions.push(
                         button::suggested("更新")
                             .padding([5, 10])
@@ -1428,18 +1421,49 @@ fn scan_local_bins(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
     apps
 }
 
+/// Query all pending updates across universal protocols via `~/.local/bin/cosmic-app-updater check --tsv`.
+fn query_universal_updates() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let updater = crate::home_dir().join(".local/bin/cosmic-app-updater");
+    if !updater.exists() {
+        return map;
+    }
+    if let Ok(out) = Command::new("timeout")
+        .args(["12"])
+        .arg(&updater)
+        .args(["check", "--tsv"])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut parts = line.splitn(3, '\t');
+            if let (Some(id), Some(_proto), Some(hint)) = (parts.next(), parts.next(), parts.next()) {
+                let id = id.trim();
+                let hint = hint.trim();
+                if !id.is_empty() && !hint.is_empty() {
+                    map.insert(id.to_string(), hint.to_string());
+                }
+            }
+        }
+    }
+    map
+}
+
 pub fn scan_all_apps() -> Vec<InstalledApp> {
     let desktops = scan_effective_desktops();
+    let universal_updates = query_universal_updates();
     let mut all = Vec::new();
     let mut seen_ids = HashSet::new();
 
-    for app in scan_flatpak(&desktops)
+    for mut app in scan_flatpak(&desktops)
         .into_iter()
         .chain(scan_portable_and_appimages(&desktops))
         .chain(scan_system_opt_apps(&desktops))
         .chain(scan_pacman_apps(&desktops))
         .chain(scan_local_bins(&desktops))
     {
+        if let Some(hint) = universal_updates.get(&app.id) {
+            app.update_hint = Some(hint.clone());
+        }
         if seen_ids.insert(app.id.clone()) {
             all.push(app);
         }
@@ -1473,36 +1497,12 @@ fn trash_path(p: &Path) -> Result<(), String> {
 fn launch_terminal_update(app: &InstalledApp) {
     let safe_name = app.name.replace('\'', "");
     let safe_id = app.id.replace('\'', "");
-    let script = if let Some(ref deb) = app.pending_deb {
-        let deb_str = deb.to_string_lossy().replace('\'', "");
-        let launch_str = app
-            .launch_bin
-            .as_deref()
-            .unwrap_or("")
-            .replace('\'', "");
-        format!(
-            "echo '=== 更新绿色版 Electron 应用：{} ==='; \
-             ~/.local/bin/deb-app-update '{}' '{}' '{}'; \
-             echo ''; echo '按回车关闭窗口...'; read -r",
-            safe_name, safe_id, deb_str, launch_str
-        )
-    } else {
-        match app.source {
-            AppSource::Flatpak => format!(
-                "echo '=== 更新 Flatpak 应用：{} ({}) ==='; \
-                 flatpak update {}; \
-                 echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
-                safe_name, safe_id, safe_id
-            ),
-            _ => format!(
-                "echo '=== 更新系统软件包：{} ({}) ==='; \
-                 echo '提示：为避免 Arch 半更新依赖冲突，将执行完整同步升级 (pacman -Syu)'; \
-                 sudo pacman -Syu; \
-                 echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
-                safe_name, safe_id
-            ),
-        }
-    };
+    let script = format!(
+        "echo '=== 通用协议自动更新：{} ==='; \
+         ~/.local/bin/cosmic-app-updater upgrade '{}'; \
+         echo ''; echo '执行结束，按回车关闭窗口...'; read -r",
+        safe_name, safe_id
+    );
     let _ = Command::new("cosmic-term")
         .args(["-e", "bash", "-lc", &script])
         .spawn();
