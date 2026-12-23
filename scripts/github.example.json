@@ -1,0 +1,12 @@
+[
+  {
+    "match": "Obsidian-",
+    "repo": "obsidianmd/obsidian-releases",
+    "asset_regex": "Obsidian-[0-9.]+\\.AppImage$"
+  },
+  {
+    "match": "CC-Switch-",
+    "repo": "farion1231/cc-switch",
+    "asset_regex": "x86_64\\.AppImage$"
+  }
+]

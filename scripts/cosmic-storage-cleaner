@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""
+cosmic-storage-cleaner: Tiered smart storage scanner & safe cleaner for COSMIC Files.
+
+Tiers:
+  - green  : Safe system/user caches (pacman old pkgs, journal logs, trash, thumbnails, browser caches)
+  - yellow : Developer tool caches (uv, pip, go-build, npm, cargo) + dormant project build dirs (target/node_modules/.venv)
+  - red    : Large files (>150 MB) in $HOME for manual inspection (locate or move to Trash; never auto-deleted)
+"""
+
+import argparse
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+BUILD_DIR_NAMES = {"target", "node_modules", ".venv", "venv", "__pycache__"}
+MIN_BUILD_DIR_BYTES = 20 * 1024 * 1024      # 20 MB
+MIN_LARGE_FILE_BYTES = 150 * 1024 * 1024    # 150 MB
+
+
+def du_bytes(path: Path, timeout: int = 4) -> int:
+    if not path.exists():
+        return 0
+    try:
+        r = subprocess.run(
+            ["timeout", str(timeout), "du", "-sb", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=timeout + 2,
+        )
+        if r.stdout:
+            return int(r.stdout.split("\t", 1)[0].strip())
+    except Exception:
+        pass
+    return 0
+
+
+def format_size(b: int) -> str:
+    val = float(b)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{b} B"
+
+
+def estimate_pacman_reclaimable() -> int:
+    """Estimate bytes reclaimable by `paccache -rk2` without sudo."""
+    if shutil.which("paccache"):
+        try:
+            r = subprocess.run(
+                ["paccache", "-dk2"],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+            # Example: "finished dry run: 185 candidates (disk space saved: 5.42 GiB)"
+            txt = r.stdout + "\n" + r.stderr
+            import re
+            m = re.search(r"disk space saved:\s*([\d.]+)\s*([KMGT]?i?B)", txt, re.I)
+            if m:
+                num = float(m.group(1))
+                u = m.group(2).upper()
+                mult = 1
+                if u.startswith("K"):
+                    mult = 1024
+                elif u.startswith("M"):
+                    mult = 1024 ** 2
+                elif u.startswith("G"):
+                    mult = 1024 ** 3
+                elif u.startswith("T"):
+                    mult = 1024 ** 4
+                return int(num * mult)
+        except Exception:
+            pass
+    # Fallback: ~60% of /var/cache/pacman/pkg
+    total = du_bytes(Path("/var/cache/pacman/pkg"))
+    return int(total * 0.6) if total > 500 * 1024 * 1024 else 0
+
+
+def scan_green_rules():
+    rules = []
+
+    def check_pacman():
+        b = estimate_pacman_reclaimable()
+        if b >= 10 * 1024 * 1024:
+            return {
+                "tier": "green",
+                "id": "pacman_cache",
+                "name": "Pacman 旧安装包缓存（保留最近 2 版）",
+                "desc": "清理 /var/cache/pacman/pkg 中过时的历史安装包，不影响已装软件（需管理员授权）",
+                "bytes": b,
+                "path": "/var/cache/pacman/pkg",
+                "needs_sudo": True,
+            }
+        return None
+
+    def check_journal():
+        total = du_bytes(Path("/var/log/journal"))
+        reclaim = max(0, total - 150 * 1024 * 1024)
+        if reclaim >= 20 * 1024 * 1024:
+            return {
+                "tier": "green",
+                "id": "journal_logs",
+                "name": "Systemd 历史系统日志（保留 14 天）",
+                "desc": "压缩 /var/log/journal 超过 14 天的旧日志，保留近期排障记录（需管理员授权）",
+                "bytes": reclaim,
+                "path": "/var/log/journal",
+                "needs_sudo": True,
+            }
+        return None
+
+    def check_trash():
+        b = du_bytes(HOME / ".local/share/Trash/files")
+        if b >= 1024 * 1024:
+            return {
+                "tier": "green",
+                "id": "trash",
+                "name": "系统回收站",
+                "desc": "永久清空 ~/.local/share/Trash 中已删除的文件",
+                "bytes": b,
+                "path": str(HOME / ".local/share/Trash/files"),
+                "needs_sudo": False,
+            }
+        return None
+
+    def check_thumbnails():
+        b = du_bytes(HOME / ".cache/thumbnails")
+        if b >= 5 * 1024 * 1024:
+            return {
+                "tier": "green",
+                "id": "thumbnails",
+                "name": "文件缩略图缓存",
+                "desc": "清理 ~/.cache/thumbnails，浏览图片视频时会自动重新生成",
+                "bytes": b,
+                "path": str(HOME / ".cache/thumbnails"),
+                "needs_sudo": False,
+            }
+        return None
+
+    def check_browsers():
+        total = 0
+        for sub in ["mozilla", "microsoft-edge", "google-chrome", "chromium"]:
+            total += du_bytes(HOME / ".cache" / sub)
+        if total >= 20 * 1024 * 1024:
+            return {
+                "tier": "green",
+                "id": "browser_cache",
+                "name": "浏览器网页缓存（Firefox / Chrome / Edge）",
+                "desc": "仅清理 ~/.cache 下临时网页缓存，不影响书签、密码与登录态",
+                "bytes": total,
+                "path": str(HOME / ".cache"),
+                "needs_sudo": False,
+            }
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        for res in ex.map(
+            lambda fn: fn(),
+            [check_pacman, check_journal, check_trash, check_thumbnails, check_browsers],
+        ):
+            if res:
+                rules.append(res)
+    return rules
+
+
+def scan_yellow_rules():
+    rules = []
+    dev_specs = [
+        ("uv_cache", "Python uv 包缓存", "清理 ~/.cache/uv，下次安装依赖时按需重新下载", HOME / ".cache/uv"),
+        ("pip_cache", "Python pip 缓存", "清理 ~/.cache/pip 下载缓存", HOME / ".cache/pip"),
+        ("go_build", "Go 编译构建缓存", "清理 ~/.cache/go-build 编译中间缓存", HOME / ".cache/go-build"),
+        ("npm_cache", "Node npm 缓存", "清理 ~/.npm/_cacache 下载缓存", HOME / ".npm/_cacache"),
+        ("cargo_cache", "Rust Cargo 源码与包缓存", "清理 ~/.cargo/registry/cache 与 src，不影响已编译程序", HOME / ".cargo/registry"),
+    ]
+
+    def probe_dev(spec):
+        rid, name, desc, p = spec
+        b = du_bytes(p)
+        if b >= 20 * 1024 * 1024:
+            return {
+                "tier": "yellow",
+                "id": rid,
+                "name": name,
+                "desc": desc,
+                "bytes": b,
+                "path": str(p),
+                "needs_sudo": False,
+            }
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        for res in ex.map(probe_dev, dev_specs):
+            if res:
+                rules.append(res)
+
+    # Scan ~/projects for dormant build directories (target, node_modules, .venv)
+    projects = HOME / "projects"
+    build_dirs = []
+    if projects.is_dir():
+        max_depth = 4
+        base_parts = len(projects.parts)
+        for root, dirs, _files in os.walk(projects):
+            rp = Path(root)
+            depth = len(rp.parts) - base_parts
+            if depth >= max_depth:
+                dirs[:] = []
+                continue
+            # Skip hidden dirs other than .venv
+            keep = []
+            for d in dirs:
+                if d in BUILD_DIR_NAMES:
+                    build_dirs.append(rp / d)
+                elif not d.startswith("."):
+                    keep.append(d)
+            dirs[:] = keep
+
+    now = time.time()
+
+    def probe_build(p: Path):
+        b = du_bytes(p, timeout=3)
+        if b >= MIN_BUILD_DIR_BYTES:
+            try:
+                days = int((now - p.stat().st_mtime) / 86400)
+            except Exception:
+                days = 0
+            rel = str(p).replace(str(HOME), "~")
+            return {
+                "tier": "yellow",
+                "id": f"proj_build:{p}",
+                "name": f"构建产物：{rel}",
+                "desc": f"开发构建/依赖目录（距上次修改 {days} 天，可随时重新构建）",
+                "bytes": b,
+                "path": str(p.parent),
+                "needs_sudo": False,
+            }
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        for res in ex.map(probe_build, build_dirs[:40]):
+            if res:
+                rules.append(res)
+
+    return rules
+
+
+def scan_large_files(root_dir: Path = None):
+    """Find top 40 single files > 150 MB under root_dir (fast bounded walk)."""
+    base = root_dir if (root_dir and root_dir.is_dir()) else HOME
+    large = []
+    skip_dirs = {
+        ".git",
+        ".cache",
+        ".local",
+        ".cargo",
+        ".rustup",
+        ".npm",
+        "node_modules",
+        ".venv",
+        "$RECYCLE.BIN",
+        "System Volume Information",
+        "lost+found",
+    }
+    for root, dirs, files in os.walk(base):
+        rp = Path(root)
+        dirs[:] = [
+            d
+            for d in dirs
+            if d not in skip_dirs and not d.startswith(".Trash")
+        ]
+        for fn in files:
+            fp = rp / fn
+            try:
+                st = fp.lstat()
+                real_bytes = min(st.st_size, st.st_blocks * 512)
+                if not fp.is_symlink() and real_bytes >= MIN_LARGE_FILE_BYTES:
+                    large.append((real_bytes, st.st_mtime, fp))
+            except Exception:
+                continue
+    large.sort(key=lambda x: x[0], reverse=True)
+    out = []
+    for sz, mtime, fp in large[:40]:
+        rel = str(fp).replace(str(HOME), "~")
+        dt = time.strftime("%Y-%m-%d", time.localtime(mtime))
+        out.append(
+            {
+                "tier": "red",
+                "id": f"large_file:{fp}",
+                "name": fp.name,
+                "desc": f"{rel} · 修改于 {dt}",
+                "bytes": sz,
+                "path": str(fp.parent),
+                "needs_sudo": False,
+            }
+        )
+    return out
+
+
+def scan_all(large_root: Path = None):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        fg = ex.submit(scan_green_rules)
+        fy = ex.submit(scan_yellow_rules)
+        fr = ex.submit(scan_large_files, large_root)
+        items = fg.result() + fy.result() + fr.result()
+    return items
+
+
+def clean_dir_contents(p: Path):
+    if not p.exists():
+        return
+    for child in p.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            try:
+                child.unlink()
+            except Exception:
+                pass
+
+
+def run_clean(rule_ids):
+    sudo_cmds = []
+    for rid in rule_ids:
+        if rid == "pacman_cache":
+            sudo_cmds.append("paccache -rk2")
+        elif rid == "journal_logs":
+            sudo_cmds.append("journalctl --vacuum-time=14d")
+        elif rid == "trash":
+            print("→ 正在清空系统回收站...")
+            clean_dir_contents(HOME / ".local/share/Trash/files")
+            clean_dir_contents(HOME / ".local/share/Trash/info")
+        elif rid == "thumbnails":
+            print("→ 正在清理缩略图缓存...")
+            clean_dir_contents(HOME / ".cache/thumbnails")
+        elif rid == "browser_cache":
+            print("→ 正在清理浏览器缓存...")
+            for sub in ["mozilla", "microsoft-edge", "google-chrome", "chromium"]:
+                clean_dir_contents(HOME / ".cache" / sub)
+        elif rid == "uv_cache":
+            print("→ 正在清理 uv 缓存...")
+            shutil.rmtree(HOME / ".cache/uv", ignore_errors=True)
+        elif rid == "pip_cache":
+            print("→ 正在清理 pip 缓存...")
+            shutil.rmtree(HOME / ".cache/pip", ignore_errors=True)
+        elif rid == "go_build":
+            print("→ 正在清理 go-build 缓存...")
+            shutil.rmtree(HOME / ".cache/go-build", ignore_errors=True)
+        elif rid == "npm_cache":
+            print("→ 正在清理 npm 缓存...")
+            shutil.rmtree(HOME / ".npm/_cacache", ignore_errors=True)
+        elif rid == "cargo_cache":
+            print("→ 正在清理 Cargo registry 缓存...")
+            shutil.rmtree(HOME / ".cargo/registry/cache", ignore_errors=True)
+            shutil.rmtree(HOME / ".cargo/registry/src", ignore_errors=True)
+        elif rid.startswith("proj_build:"):
+            target = Path(rid.split(":", 1)[1])
+            if target.is_dir() and str(target).startswith(str(HOME / "projects")):
+                print(f"→ 正在清理构建目录：{target}")
+                shutil.rmtree(target, ignore_errors=True)
+        elif rid.startswith("large_file:"):
+            target = Path(rid.split(":", 1)[1])
+            allowed_prefixes = (str(HOME), "/run/media/", "/mnt/", "/media/")
+            if target.exists() and str(target).startswith(allowed_prefixes):
+                print(f"→ 正在移入回收站：{target}")
+                subprocess.run(["gio", "trash", str(target)], check=False)
+
+    if sudo_cmds:
+        joined = " && ".join(sudo_cmds)
+        print(f"→ 执行系统级安全清理（需输入开机密码）：{joined}")
+        subprocess.run(["sudo", "bash", "-c", joined], check=True)
+
+    print("✅ 所选清理项已全部执行完毕！")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="COSMIC Files smart storage cleaner")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("scan", help="Scan reclaimable caches, build dirs, and large files")
+    s.add_argument("--tsv", action="store_true", help="Output TSV for COSMIC Files UI")
+    s.add_argument("--large-root", default="", help="Root directory for Large File Radar (default: $HOME)")
+    c = sub.add_parser("clean", help="Clean selected rule IDs")
+    c.add_argument("ids", nargs="+", help="Rule IDs to clean")
+    args = ap.parse_args()
+
+    if args.cmd == "scan":
+        lroot = Path(args.large_root) if args.large_root else None
+        items = scan_all(lroot)
+        if args.tsv:
+            for it in items:
+                sudo_flag = "1" if it["needs_sudo"] else "0"
+                # tier\tid\tbytes\tsudo\tpath\tname\tdesc
+                print(
+                    f"{it['tier']}\t{it['id']}\t{it['bytes']}\t{sudo_flag}\t{it['path']}\t{it['name']}\t{it['desc']}"
+                )
+        else:
+            for tier in ("green", "yellow", "red"):
+                sub_items = [x for x in items if x["tier"] == tier]
+                tot = sum(x["bytes"] for x in sub_items)
+                print(f"\n=== {tier.upper()} ({len(sub_items)} 项, 合计 {format_size(tot)}) ===")
+                for it in sub_items:
+                    print(f"  {format_size(it['bytes']):>9s} | {it['name']}  ({it['id']})")
+    elif args.cmd == "clean":
+        run_clean(args.ids)
+
+
+if __name__ == "__main__":
+    main()
