@@ -1,6 +1,8 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: GPL-3.0-only
 
+#[cfg(target_os = "linux")]
+mod native;
 use crate::scan::has_recents;
 use crate::trash::TrashItem;
 use cosmic::app::{self, Core, Task, context_drawer};
@@ -340,6 +342,8 @@ impl MenuAction for NavMenuAction {
 /// Messages that are used specifically by our [`App`].
 #[derive(Clone, Debug)]
 pub enum Message {
+    #[cfg(target_os = "linux")]
+    Native(native::Call),
     AddToSidebar(Option<Entity>),
     OpenStorageOverview(Option<PathBuf>),
     StoragePanel(crate::storage_panel::StorageMsg),
@@ -5404,6 +5408,8 @@ impl Application for App {
                 // Forward cosmic messages
                 return Task::perform(async move { cosmic }, cosmic::action::cosmic);
             }
+            #[cfg(target_os = "linux")]
+            Message::Native(call) => return self.native(call),
             Message::None => {}
             #[cfg(all(feature = "wayland", feature = "desktop-applet"))]
             Message::Overlap(w_id, overlap_notify_event) => match overlap_notify_event {
@@ -7098,6 +7104,10 @@ impl Application for App {
             subscriptions.push(dialog.subscription());
         };
 
+        #[cfg(target_os = "linux")]
+        if std::env::var("BAIMO_FILES_A1").as_deref() == Ok("1") {
+            subscriptions.push(native::subscription());
+        }
         Subscription::batch(subscriptions)
     }
 }

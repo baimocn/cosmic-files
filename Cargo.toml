@@ -29,10 +29,11 @@ paste = "1.0"
 regex = "1"
 rustc-hash = "2.1"
 serde = { version = "1", features = ["serde_derive"] }
+serde_json = "1"
 shlex = { version = "2.0" }
 tempfile = "3"
 tikv-jemallocator = { version = "0.7", optional = true }
-tokio = { version = "1", features = ["process", "sync"] }
+tokio = { version = "1", features = ["process", "sync", "net", "io-util", "time"] }
 url = "2.5"
 walkdir = "2.5.0"
 wayland-client = { version = "0.31.15", optional = true }
