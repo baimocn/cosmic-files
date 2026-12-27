@@ -513,8 +513,8 @@ def upgrade_all():
         if subprocess.run(["paru", "-Syu"]).returncode != 0:
             failed.append("AUR/系统包 (paru)")
     elif has_pacman:
-        print("\n>>> [系统包] 正在执行 sudo pacman -Syu ...")
-        if subprocess.run(["sudo", "pacman", "-Syu"]).returncode != 0:
+        print("\n>>> [系统包] 正在执行 sudo /usr/bin/pacman -Syu ...")
+        if subprocess.run(["sudo", "/usr/bin/pacman", "-Syu"]).returncode != 0:
             failed.append("系统包 (pacman)")
 
     if has_flatpak:
@@ -557,7 +557,7 @@ def upgrade_single(item: dict):
     print(f"=== 协议: {proto} | 目标: {target_id} | {item['hint']} ===")
 
     if proto == "pacman":
-        subprocess.run(["sudo", "pacman", "-Syu"], check=True)
+        subprocess.run(["sudo", "/usr/bin/pacman", "-Syu"], check=True)
     elif proto == "aur":
         subprocess.run(["paru", "-Syu"], check=True)
     elif proto == "flatpak":

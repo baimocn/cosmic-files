@@ -328,9 +328,9 @@ def run_clean(rule_ids):
     sudo_cmds = []
     for rid in rule_ids:
         if rid == "pacman_cache":
-            sudo_cmds.append("paccache -rk2")
+            sudo_cmds.append("/usr/bin/paccache -rk2")
         elif rid == "journal_logs":
-            sudo_cmds.append("journalctl --vacuum-time=14d")
+            sudo_cmds.append("/usr/bin/journalctl --vacuum-time=14d")
         elif rid == "trash":
             print("→ 正在清空系统回收站...")
             clean_dir_contents(HOME / ".local/share/Trash/files")
@@ -371,9 +371,10 @@ def run_clean(rule_ids):
                 subprocess.run(["gio", "trash", str(target)], check=False)
 
     if sudo_cmds:
-        joined = " && ".join(sudo_cmds)
-        print(f"→ 执行系统级安全清理（需输入开机密码）：{joined}")
-        subprocess.run(["sudo", "bash", "-c", joined], check=True)
+        print("→ 执行系统级安全清理（已启用白名单免密）：")
+        for sc in sudo_cmds:
+            print(f"  $ sudo {sc}")
+            subprocess.run(["sudo"] + sc.split(), check=True)
 
     print("✅ 所选清理项已全部执行完毕！")
 
