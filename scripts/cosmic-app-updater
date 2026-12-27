@@ -327,40 +327,101 @@ def check_github_apps():
     return results
 
 
-def check_pacman_and_aur():
+HEALTH_WARNINGS = []
+
+
+def vercmp_newer(remote: str, local: str) -> bool:
+    if not remote or not local or remote == local:
+        return False
+    r = run_cmd(["vercmp", remote, local], timeout=2)
+    if r and r.returncode == 0:
+        try:
+            return int(r.stdout.strip()) > 0
+        except Exception:
+            pass
+    return is_newer(remote, local)
+
+
+def check_pacman():
     updates = {}
-    # 1. Official repos (pacman -Qu)
-    r = run_cmd(["pacman", "-Qu"], timeout=6)
-    if r and r.stdout:
-        for line in r.stdout.splitlines():
-            ignored = "[ignored]" in line
-            clean = line.replace("[ignored]", "")
-            parts = clean.split()
-            if len(parts) >= 4 and parts[2] == "->":
-                pkg, old_v, new_v = parts[0], parts[1], parts[3]
-                updates[pkg] = {
-                    "id": pkg,
-                    "protocol": "pacman",
-                    "local_version": old_v,
-                    "remote_version": new_v,
-                    "hint": f"已被 IgnorePkg 锁定 → {new_v}" if ignored else f"可更新 {old_v} → {new_v}",
-                }
-    # 2. AUR packages (paru -Qua)
-    if shutil.which("paru"):
-        r = run_cmd(["paru", "-Qua"], timeout=8)
-        if r and r.stdout:
-            for line in r.stdout.splitlines():
+    used_live = False
+    # 1. Prefer `checkupdates` (pacman-contrib): safely syncs a temp DB without sudo!
+    if shutil.which("checkupdates"):
+        r = run_cmd(["checkupdates"], timeout=9)
+        if r is not None and r.returncode in (0, 2):
+            used_live = True
+            for line in (r.stdout or "").splitlines():
                 parts = line.split()
                 if len(parts) >= 4 and parts[2] == "->":
                     pkg, old_v, new_v = parts[0], parts[1], parts[3]
                     updates[pkg] = {
                         "id": pkg,
-                        "protocol": "aur",
+                        "protocol": "pacman",
                         "local_version": old_v,
                         "remote_version": new_v,
-                        "hint": f"AUR 可更新 {old_v} → {new_v}",
+                        "hint": f"可更新 {old_v} → {new_v}",
+                    }
+    # 2. Fallback to local pacman -Qu if checkupdates failed or timed out
+    if not used_live:
+        if shutil.which("checkupdates"):
+            HEALTH_WARNINGS.append("pacman 联网同步超时，已回退本地索引")
+        r = run_cmd(["pacman", "-Qu"], timeout=5)
+        if r and r.stdout:
+            for line in r.stdout.splitlines():
+                ignored = "[ignored]" in line
+                clean = line.replace("[ignored]", "")
+                parts = clean.split()
+                if len(parts) >= 4 and parts[2] == "->":
+                    pkg, old_v, new_v = parts[0], parts[1], parts[3]
+                    updates[pkg] = {
+                        "id": pkg,
+                        "protocol": "pacman",
+                        "local_version": old_v,
+                        "remote_version": new_v,
+                        "hint": f"已被 IgnorePkg 锁定 → {new_v}" if ignored else f"可更新 {old_v} → {new_v}",
                     }
     return list(updates.values())
+
+
+def check_aur():
+    """Fast, timeout-safe AUR checker via pacman -Qm + direct AUR RPC v5 + vercmp."""
+    updates = []
+    r = run_cmd(["pacman", "-Qm"], timeout=3)
+    if not r or not r.stdout:
+        return updates
+    foreign = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            foreign[parts[0]] = parts[1]
+    if not foreign:
+        return updates
+
+    # Batch query AUR RPC v5 with strict 4s timeout (eliminates 66s+ paru -Qua hangs)
+    pkgs = list(foreign.keys())
+    try:
+        for i in range(0, len(pkgs), 80):
+            chunk = pkgs[i : i + 80]
+            qs = "&".join(f"arg[]={urllib.parse.quote(p)}" for p in chunk)
+            url = f"https://aur.archlinux.org/rpc/v5/info?{qs}"
+            data = json.loads(http_get(url, timeout=4))
+            for rec in data.get("results", []):
+                name = rec.get("Name")
+                new_v = rec.get("Version")
+                old_v = foreign.get(name, "")
+                if name and new_v and old_v and vercmp_newer(new_v, old_v):
+                    updates.append(
+                        {
+                            "id": name,
+                            "protocol": "aur",
+                            "local_version": old_v,
+                            "remote_version": new_v,
+                            "hint": f"AUR 可更新 {old_v} → {new_v}",
+                        }
+                    )
+    except Exception:
+        HEALTH_WARNINGS.append("AUR RPC 响应超时")
+    return updates
 
 
 def check_flatpak():
@@ -369,9 +430,12 @@ def check_flatpak():
         return updates
     r = run_cmd(
         ["flatpak", "remote-ls", "--updates", "--app", "--columns=application,version"],
-        timeout=6,
+        timeout=5,
     )
-    if r and r.stdout:
+    if r is None:
+        HEALTH_WARNINGS.append("Flatpak 检测超时")
+        return updates
+    if r.stdout:
         for line in r.stdout.splitlines():
             parts = line.split("\t")
             if parts and parts[0].strip():
@@ -390,6 +454,7 @@ def check_flatpak():
 
 
 def collect_all_updates():
+    HEALTH_WARNINGS.clear()
     scan_dirs = []
     for base in [HOME / ".local/opt", HOME / "opt", Path("/opt")]:
         if base.is_dir():
@@ -398,9 +463,10 @@ def collect_all_updates():
                     scan_dirs.append(d)
 
     all_items = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
         futs = [
-            ex.submit(check_pacman_and_aur),
+            ex.submit(check_pacman),
+            ex.submit(check_aur),
             ex.submit(check_flatpak),
             ex.submit(check_github_apps),
         ]
@@ -605,9 +671,13 @@ def main():
         if args.json:
             print(json.dumps(items, ensure_ascii=False))
         elif args.tsv:
+            if HEALTH_WARNINGS:
+                print(f"__HEALTH__\tmeta\t{'；'.join(HEALTH_WARNINGS)}")
             for it in items:
                 print(f"{it['id']}\t{it['protocol']}\t{it['hint']}")
         else:
+            if HEALTH_WARNINGS:
+                print(f"⚠ 协议提示：{'；'.join(HEALTH_WARNINGS)}")
             if not items:
                 print("所有受支持协议的应用均已是最新版本。")
             for it in items:

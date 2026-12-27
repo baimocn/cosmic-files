@@ -16,6 +16,7 @@ use crate::location::Location;
 pub mod app;
 pub mod app_manager;
 mod archive;
+pub mod fast_scanner;
 pub mod storage_panel;
 pub mod channel;
 pub mod clipboard;

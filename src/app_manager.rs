@@ -101,9 +101,12 @@ pub struct InstalledApp {
 pub enum AppMgrMsg {
     Refresh,
     AppsLoaded(Vec<InstalledApp>),
+    UpdatesLoaded(HashMap<String, String>, String),
     FilterChanged(AppFilter),
     SortChanged(AppSort),
     SearchChanged(String),
+    ToggleSysUpdatesExpand,
+    UpdateSysPkgsInTerminal,
     RequestUninstall(String),
     ToggleCleanResidual(bool),
     CancelUninstall,
@@ -121,6 +124,9 @@ pub struct AppManagerState {
     pub apps_list: Vec<InstalledApp>,
     pub loaded: bool,
     pub scanning: bool,
+    pub checking_updates: bool,
+    pub update_health: Option<String>,
+    pub expand_sys_updates: bool,
     pub filter: AppFilter,
     pub sort: AppSort,
     pub search: String,
@@ -136,6 +142,9 @@ impl Default for AppManagerState {
             apps_list: Vec::new(),
             loaded: false,
             scanning: false,
+            checking_updates: false,
+            update_health: None,
+            expand_sys_updates: false,
             filter: AppFilter::DesktopApps,
             sort: AppSort::SizeDesc,
             search: String::new(),
@@ -157,14 +166,27 @@ impl AppManagerState {
 
     pub fn refresh(&mut self) -> Task<AppMgrMsg> {
         self.scanning = true;
-        Task::perform(
+        self.checking_updates = true;
+        // Two-stage async loading:
+        // Stage 1 (<250ms): scan local installed apps + apply cached SWR update hints immediately
+        // Stage 2 (background): run universal update checker & merge fresh hints without blocking UI
+        let local_task = Task::perform(
             async move {
-                tokio::task::spawn_blocking(scan_all_apps)
+                tokio::task::spawn_blocking(scan_local_apps_with_cached_updates)
                     .await
                     .unwrap_or_default()
             },
             AppMgrMsg::AppsLoaded,
-        )
+        );
+        let update_task = Task::perform(
+            async move {
+                tokio::task::spawn_blocking(query_universal_updates)
+                    .await
+                    .unwrap_or_default()
+            },
+            |(map, health)| AppMgrMsg::UpdatesLoaded(map, health),
+        );
+        Task::batch([local_task, update_task])
     }
 
     /// Returns `(task, open_path_opt, back_to_files)`.
@@ -175,6 +197,27 @@ impl AppManagerState {
                 self.apps_list = list;
                 self.loaded = true;
                 self.scanning = false;
+                (Task::none(), None, false)
+            }
+            AppMgrMsg::UpdatesLoaded(updates, health) => {
+                self.checking_updates = false;
+                self.update_health = if health.is_empty() { None } else { Some(health.clone()) };
+                crate::fast_scanner::save_updater_cache(&updates, &health);
+                for app in &mut self.apps_list {
+                    app.update_hint = updates.get(&app.id).cloned();
+                }
+                (Task::none(), None, false)
+            }
+            AppMgrMsg::ToggleSysUpdatesExpand => {
+                self.expand_sys_updates = !self.expand_sys_updates;
+                (Task::none(), None, false)
+            }
+            AppMgrMsg::UpdateSysPkgsInTerminal => {
+                launch_terminal_sys_upgrade();
+                self.status_banner = Some((
+                    false,
+                    "已在 COSMIC 终端启动系统底层与运行库更新（pacman -Syu），完成后点右上角刷新即可".to_string(),
+                ));
                 (Task::none(), None, false)
             }
             AppMgrMsg::FilterChanged(f) => {
@@ -545,6 +588,16 @@ impl AppManagerState {
         .padding([10, 14])
         .width(Length::Fill);
 
+        let count_updatable_desktop = self
+            .apps_list
+            .iter()
+            .filter(|a| a.update_hint.is_some() && a.source.is_desktop_app())
+            .count();
+        let count_updatable_sys = self
+            .apps_list
+            .iter()
+            .filter(|a| a.update_hint.is_some() && !a.source.is_desktop_app())
+            .count();
         let upd_accent = if count_updatable > 0 {
             ACCENT_GREEN
         } else {
@@ -560,27 +613,31 @@ impl AppManagerState {
                         Column::new()
                             .spacing(2)
                             .width(Length::Fill)
-                            .push(text::caption("可更新应用（点击筛选）"))
+                            .push(
+                                Row::new()
+                                    .spacing(6)
+                                    .align_y(Alignment::Center)
+                                    .push(text::caption("可更新应用（点击筛选）").width(Length::Fill))
+                                    .push(if self.checking_updates {
+                                        pill_badge("联网检测中…".to_string(), ACCENT_CYAN)
+                                    } else if self.update_health.is_some() {
+                                        pill_badge("部分源超时".to_string(), ACCENT_AMBER)
+                                    } else {
+                                        pill_badge("✓ 已同步".to_string(), upd_accent)
+                                    }),
+                            )
                             .push(
                                 Row::new()
                                     .spacing(8)
                                     .align_y(Alignment::Center)
                                     .push(colored_text(
                                         if count_updatable > 0 {
-                                            format!("{} 项可升级", count_updatable)
+                                            format!("桌面 {} · 系统 {}", count_updatable_desktop, count_updatable_sys)
                                         } else {
                                             "全部最新".to_string()
                                         },
                                         upd_accent,
-                                        20.0,
-                                    ))
-                                    .push(pill_badge(
-                                        if count_updatable > 0 {
-                                            "立即查看".to_string()
-                                        } else {
-                                            "✓ 正常".to_string()
-                                        },
-                                        upd_accent,
+                                        18.0,
                                     )),
                             ),
                     ),
@@ -638,7 +695,89 @@ impl AppManagerState {
             .push(kpi_size);
 
         let mut grid = Column::new().spacing(10).padding([4, 2]);
-        for chunk in filtered.iter().take(160).collect::<Vec<_>>().chunks(2) {
+        // In Updatable tab, fold non-desktop system library updates into one clean summary card
+        // unless expanded, so desktop app updates are never buried by 100+ C/system libraries.
+        let mut display_list: Vec<&InstalledApp> = Vec::with_capacity(filtered.len());
+        if self.filter == AppFilter::Updatable && count_updatable_sys > 0 {
+            let sys_upd_bytes: u64 = filtered
+                .iter()
+                .filter(|a| !a.source.is_desktop_app())
+                .map(|a| a.size_bytes)
+                .sum();
+            let sys_summary = tinted_card(
+                Row::new()
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .push(accent_strip_widget(ACCENT_CYAN, 40.0))
+                    .push(icon::from_name("package-x-generic-symbolic").size(24))
+                    .push(
+                        Column::new()
+                            .spacing(2)
+                            .width(Length::Fill)
+                            .push(
+                                Row::new()
+                                    .spacing(8)
+                                    .align_y(Alignment::Center)
+                                    .push(text::title4(format!(
+                                        "系统底层与运行库更新（{} 个包）",
+                                        count_updatable_sys
+                                    )))
+                                    .push(pill_badge(
+                                        format_bytes_binary(sys_upd_bytes),
+                                        ACCENT_CYAN,
+                                    )),
+                            )
+                            .push(text::caption(
+                                "内核、驱动、系统运行库等底层包已自动归并，避免刷屏干扰桌面应用列表",
+                            )),
+                    )
+                    .push(
+                        button::standard(if self.expand_sys_updates {
+                            "收起清单"
+                        } else {
+                            "展开清单"
+                        })
+                        .padding([5, 11])
+                        .on_press(map_msg(AppMgrMsg::ToggleSysUpdatesExpand)),
+                    )
+                    .push(
+                        button::suggested("一键系统升级")
+                            .padding([5, 12])
+                            .on_press(map_msg(AppMgrMsg::UpdateSysPkgsInTerminal)),
+                    ),
+                ACCENT_CYAN,
+                10.0,
+            )
+            .padding([12, 14])
+            .width(Length::Fill);
+            grid = grid.push(sys_summary);
+
+            for a in &filtered {
+                if a.source.is_desktop_app() || self.expand_sys_updates {
+                    display_list.push(*a);
+                }
+            }
+        } else {
+            display_list.extend(filtered.iter().copied());
+        }
+
+        if let Some(ref health_warn) = self.update_health {
+            grid = grid.push(
+                tinted_card(
+                    Row::new()
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .push(accent_strip_widget(ACCENT_AMBER, 16.0))
+                        .push(text::caption(format!("⚠ 更新检测提示：{}", health_warn))),
+                    ACCENT_AMBER,
+                    8.0,
+                )
+                .padding([8, 12])
+                .width(Length::Fill),
+            );
+        }
+
+        for chunk in display_list.iter().take(160).collect::<Vec<_>>().chunks(2) {
             let mut r = Row::new().spacing(10);
             for app in chunk {
                 let confirming = self.confirm_id.as_deref() == Some(app.id.as_str());
@@ -1067,22 +1206,7 @@ fn detect_residual_dirs(app_name: &str, id_hint: &str) -> Vec<PathBuf> {
 }
 
 fn dir_du_map(dir: &Path) -> HashMap<PathBuf, u64> {
-    let mut size_map = HashMap::new();
-    if let Ok(out) = Command::new("timeout")
-        .args(["5", "du", "-B1", "-d", "1"])
-        .arg(dir)
-        .output()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut p = line.splitn(2, '\t');
-            if let (Some(sz), Some(path)) = (p.next(), p.next()) {
-                if let Ok(b) = sz.trim().parse::<u64>() {
-                    size_map.insert(PathBuf::from(path.trim()), b);
-                }
-            }
-        }
-    }
-    size_map
+    crate::fast_scanner::fast_dir_size_map(dir)
 }
 
 fn find_matching_desktop<'a>(
@@ -1644,14 +1768,16 @@ fn scan_local_bins(desktops: &[DesktopMeta]) -> Vec<InstalledApp> {
 }
 
 /// Query all pending updates across universal protocols via `~/.local/bin/cosmic-app-updater check --tsv`.
-fn query_universal_updates() -> HashMap<String, String> {
+/// Returns `(updates_map, health_warnings)`.
+fn query_universal_updates() -> (HashMap<String, String>, String) {
     let mut map = HashMap::new();
+    let mut health = String::new();
     let updater = crate::home_dir().join(".local/bin/cosmic-app-updater");
     if !updater.exists() {
-        return map;
+        return (map, health);
     }
     if let Ok(out) = Command::new("timeout")
-        .args(["12"])
+        .args(["14"])
         .arg(&updater)
         .args(["check", "--tsv"])
         .output()
@@ -1661,18 +1787,23 @@ fn query_universal_updates() -> HashMap<String, String> {
             if let (Some(id), Some(_proto), Some(hint)) = (parts.next(), parts.next(), parts.next()) {
                 let id = id.trim();
                 let hint = hint.trim();
-                if !id.is_empty() && !hint.is_empty() {
+                if id == "__HEALTH__" {
+                    health = hint.to_string();
+                } else if !id.is_empty() && !hint.is_empty() {
                     map.insert(id.to_string(), hint.to_string());
                 }
             }
         }
     }
-    map
+    (map, health)
 }
 
-pub fn scan_all_apps() -> Vec<InstalledApp> {
+/// Fast Stage-1 local scan (<250ms): scans installed apps + applies cached SWR update hints.
+pub fn scan_local_apps_with_cached_updates() -> Vec<InstalledApp> {
     let desktops = scan_effective_desktops();
-    let universal_updates = query_universal_updates();
+    let cached_updates = crate::fast_scanner::load_updater_cache()
+        .map(|(_, _, map)| map)
+        .unwrap_or_default();
     let mut all = Vec::new();
     let mut seen_ids = HashSet::new();
 
@@ -1683,7 +1814,7 @@ pub fn scan_all_apps() -> Vec<InstalledApp> {
         .chain(scan_pacman_apps(&desktops))
         .chain(scan_local_bins(&desktops))
     {
-        if let Some(hint) = universal_updates.get(&app.id) {
+        if let Some(hint) = cached_updates.get(&app.id) {
             app.update_hint = Some(hint.clone());
         }
         if seen_ids.insert(app.id.clone()) {
@@ -1734,6 +1865,15 @@ fn launch_terminal_update_all() {
     let script = "echo '=== COSMIC 应用中心 · 一键全部更新 ==='; \
          ~/.local/bin/cosmic-app-updater upgrade all; \
          echo ''; echo '全部更新流程结束，按回车关闭窗口后在界面点刷新即可...'; read -r";
+    let _ = Command::new("cosmic-term")
+        .args(["-e", "bash", "-lc", script])
+        .spawn();
+}
+
+fn launch_terminal_sys_upgrade() {
+    let script = "echo '=== COSMIC 应用中心 · 系统底层与运行库更新 ==='; \
+         if command -v paru >/dev/null 2>&1; then paru -Syu; else sudo pacman -Syu; fi; \
+         echo ''; echo '系统更新结束，按回车关闭窗口后在界面点刷新即可...'; read -r";
     let _ = Command::new("cosmic-term")
         .args(["-e", "bash", "-lc", script])
         .spawn();

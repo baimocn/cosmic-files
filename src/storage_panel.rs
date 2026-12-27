@@ -325,47 +325,16 @@ pub fn list_disks() -> Vec<DiskInfo> {
 }
 
 pub fn analyze_dir_children(scan_path: &StdPath) -> Vec<DirUsage> {
-    let Ok(out) = Command::new("timeout")
-        .args(["8", "du", "-B1", "-d", "1", "-x", "-a"])
-        .arg(scan_path)
-        .output()
-    else {
-        return Vec::new();
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut items: Vec<(u64, PathBuf)> = Vec::new();
-    for line in stdout.lines() {
-        let mut parts = line.splitn(2, '\t');
-        let Some(sz_str) = parts.next() else { continue };
-        let Some(p_str) = parts.next() else { continue };
-        let p = PathBuf::from(p_str.trim());
-        if p == scan_path {
-            continue;
-        }
-        if let Ok(bytes) = sz_str.trim().parse::<u64>() {
-            if bytes > 0 {
-                items.push((bytes, p));
-            }
-        }
-    }
-    items.sort_by(|a, b| b.0.cmp(&a.0));
-    items
-        .into_iter()
-        .take(14)
+    let raw = crate::fast_scanner::fast_dir_children(scan_path, 14);
+    crate::fast_scanner::save_dir_cache(scan_path, &raw);
+    raw.into_iter()
         .enumerate()
-        .map(|(idx, (bytes, path))| {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.to_string_lossy().to_string());
-            let is_dir = path.is_dir();
-            DirUsage {
-                name,
-                path,
-                bytes,
-                color_idx: idx,
-                is_dir,
-            }
+        .map(|(idx, e)| DirUsage {
+            name: e.name,
+            path: e.path,
+            bytes: e.bytes,
+            color_idx: idx,
+            is_dir: e.is_dir,
         })
         .collect()
 }
@@ -387,41 +356,226 @@ pub fn resolve_mount_point(disks: &[DiskInfo], target: &StdPath) -> PathBuf {
     best.cloned().unwrap_or_else(|| PathBuf::from("/"))
 }
 
-fn run_cleaner_scan(large_root: PathBuf) -> Vec<CleanItem> {
-    let cleaner = crate::home_dir().join(".local/bin/cosmic-storage-cleaner");
+fn parse_size_unit_token(num: &str, unit: &str) -> u64 {
+    let val: f64 = num.parse().unwrap_or(0.0);
+    let mult: f64 = match unit.to_ascii_uppercase().as_str() {
+        "B" => 1.0,
+        "K" | "KB" | "KIB" => 1024.0,
+        "M" | "MB" | "MIB" => 1024.0 * 1024.0,
+        "G" | "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "T" | "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => 1.0,
+    };
+    (val * mult) as u64
+}
+
+fn probe_paccache_reclaimable() -> u64 {
     let Ok(out) = Command::new("timeout")
-        .args(["30"])
-        .arg(&cleaner)
-        .args(["scan", "--tsv", "--large-root"])
-        .arg(&large_root)
+        .env("LC_ALL", "C")
+        .args(["4", "paccache", "-dk2"])
         .output()
     else {
-        return Vec::new();
+        return 0;
     };
-    let mut items = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let parts: Vec<&str> = line.splitn(7, '\t').collect();
-        if parts.len() < 7 {
-            continue;
+    let txt = String::from_utf8_lossy(&out.stdout);
+    // e.g. "finished dry run: 214 candidates (disk space saved: 1.84 GiB)"
+    if let Some(pos) = txt.find("disk space saved:") {
+        let rest = txt[pos + "disk space saved:".len()..].trim();
+        let trimmed = rest.trim_end_matches(')').trim();
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(n), Some(u)) = (parts.next(), parts.next()) {
+            return parse_size_unit_token(n, u);
         }
-        let tier = match parts[0] {
-            "green" => CleanTier::Green,
-            "yellow" => CleanTier::Yellow,
-            "red" => CleanTier::Red,
-            _ => continue,
-        };
-        let bytes = parts[2].parse::<u64>().unwrap_or(0);
-        items.push(CleanItem {
-            tier,
-            id: parts[1].to_string(),
-            bytes,
-            needs_sudo: parts[3] == "1",
-            path: PathBuf::from(parts[4]),
-            name: parts[5].to_string(),
-            desc: parts[6].to_string(),
-        });
     }
-    items
+    0
+}
+
+fn probe_journal_bytes() -> u64 {
+    let Ok(out) = Command::new("timeout")
+        .env("LC_ALL", "C")
+        .args(["3", "journalctl", "--disk-usage"])
+        .output()
+    else {
+        return 0;
+    };
+    let txt = String::from_utf8_lossy(&out.stdout);
+    // e.g. "Archived and active journals take up 412.0M in the file system."
+    for tok in txt.split_whitespace() {
+        let clean = tok.trim_end_matches('.');
+        if clean.len() >= 2 {
+            let split_at = clean
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(0);
+            if split_at > 0 {
+                let (num, unit) = clean.split_at(split_at);
+                if matches!(unit, "B" | "K" | "M" | "G" | "T") {
+                    return parse_size_unit_token(num, unit);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn run_cleaner_scan(large_root: PathBuf) -> Vec<CleanItem> {
+    let home = crate::home_dir();
+    let home_str = home.to_string_lossy().to_string();
+
+    let mut green = Vec::new();
+    let mut yellow = Vec::new();
+    let mut red = Vec::new();
+
+    std::thread::scope(|s| {
+        let h_green = s.spawn(|| {
+            let mut g = Vec::new();
+            let pac_b = probe_paccache_reclaimable();
+            if pac_b >= 20 * 1024 * 1024 {
+                g.push(CleanItem {
+                    tier: CleanTier::Green,
+                    id: "pacman_cache".to_string(),
+                    name: "pacman 旧版本安装包缓存".to_string(),
+                    desc: "执行 paccache -rk2，安全保留最近 2 个版本以便回滚".to_string(),
+                    bytes: pac_b,
+                    path: PathBuf::from("/var/cache/pacman/pkg"),
+                    needs_sudo: true,
+                });
+            }
+            let j_b = probe_journal_bytes();
+            if j_b >= 150 * 1024 * 1024 {
+                g.push(CleanItem {
+                    tier: CleanTier::Green,
+                    id: "journal_logs".to_string(),
+                    name: "systemd 旧系统日志".to_string(),
+                    desc: "仅保留最近 14 天日志（journalctl --vacuum-time=14d）".to_string(),
+                    bytes: j_b.saturating_mul(65) / 100,
+                    path: PathBuf::from("/var/log/journal"),
+                    needs_sudo: true,
+                });
+            }
+            let trash_dir = home.join(".local/share/Trash/files");
+            let trash_b = crate::fast_scanner::subtree_allocated_bytes(&trash_dir, None);
+            if trash_b >= 5 * 1024 * 1024 {
+                g.push(CleanItem {
+                    tier: CleanTier::Green,
+                    id: "trash".to_string(),
+                    name: "系统回收站".to_string(),
+                    desc: "清空 ~/.local/share/Trash 中已删除的文件".to_string(),
+                    bytes: trash_b,
+                    path: trash_dir,
+                    needs_sudo: false,
+                });
+            }
+            let thumb_dir = home.join(".cache/thumbnails");
+            let thumb_b = crate::fast_scanner::subtree_allocated_bytes(&thumb_dir, None);
+            if thumb_b >= 10 * 1024 * 1024 {
+                g.push(CleanItem {
+                    tier: CleanTier::Green,
+                    id: "thumbnails".to_string(),
+                    name: "图片与视频缩略图缓存".to_string(),
+                    desc: "清理 ~/.cache/thumbnails，浏览时自动按需重建".to_string(),
+                    bytes: thumb_b,
+                    path: thumb_dir,
+                    needs_sudo: false,
+                });
+            }
+            let mut browser_b = 0u64;
+            for sub in ["mozilla", "microsoft-edge", "google-chrome", "chromium"] {
+                browser_b = browser_b.saturating_add(
+                    crate::fast_scanner::subtree_allocated_bytes(&home.join(".cache").join(sub), None),
+                );
+            }
+            if browser_b >= 30 * 1024 * 1024 {
+                g.push(CleanItem {
+                    tier: CleanTier::Green,
+                    id: "browser_cache".to_string(),
+                    name: "浏览器网页缓存".to_string(),
+                    desc: "仅清理 ~/.cache 下浏览器临时缓存，不影响登录态与书签".to_string(),
+                    bytes: browser_b,
+                    path: home.join(".cache"),
+                    needs_sudo: false,
+                });
+            }
+            g.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            g
+        });
+
+        let h_yellow = s.spawn(|| {
+            let mut y = Vec::new();
+            let dev_specs = [
+                ("uv_cache", "Python uv 包缓存", "清理 ~/.cache/uv，下次安装依赖时按需重新下载", home.join(".cache/uv")),
+                ("pip_cache", "Python pip 缓存", "清理 ~/.cache/pip 下载缓存", home.join(".cache/pip")),
+                ("go_build", "Go 编译构建缓存", "清理 ~/.cache/go-build 编译中间缓存", home.join(".cache/go-build")),
+                ("npm_cache", "Node npm 缓存", "清理 ~/.npm/_cacache 下载缓存", home.join(".npm/_cacache")),
+                ("cargo_cache", "Rust Cargo 源码与包缓存", "清理 ~/.cargo/registry/cache 与 src，不影响已编译程序", home.join(".cargo/registry")),
+            ];
+            for (rid, name, desc, p) in dev_specs {
+                let b = crate::fast_scanner::subtree_allocated_bytes(&p, None);
+                if b >= 20 * 1024 * 1024 {
+                    y.push(CleanItem {
+                        tier: CleanTier::Yellow,
+                        id: rid.to_string(),
+                        name: name.to_string(),
+                        desc: desc.to_string(),
+                        bytes: b,
+                        path: p,
+                        needs_sudo: false,
+                    });
+                }
+            }
+            for hit in crate::fast_scanner::fast_scan_project_builds(
+                &home.join("projects"),
+                100 * 1024 * 1024,
+            ) {
+                let rel = hit.path.to_string_lossy().replace(&home_str, "~");
+                y.push(CleanItem {
+                    tier: CleanTier::Yellow,
+                    id: format!("proj_build:{}", hit.path.display()),
+                    name: format!("构建产物：{}", rel),
+                    desc: format!("开发构建/依赖目录（距上次修改 {} 天，可随时重新构建）", hit.age_days),
+                    bytes: hit.bytes,
+                    path: hit.parent,
+                    needs_sudo: false,
+                });
+            }
+            y.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+            y
+        });
+
+        let h_red = s.spawn(|| {
+            let mut r = Vec::new();
+            for hit in crate::fast_scanner::fast_scan_large_files(
+                &large_root,
+                150 * 1024 * 1024,
+                40,
+            ) {
+                let rel = hit.path.to_string_lossy().replace(&home_str, "~");
+                r.push(CleanItem {
+                    tier: CleanTier::Red,
+                    id: format!("large_file:{}", hit.path.display()),
+                    name: hit.name,
+                    desc: rel,
+                    bytes: hit.bytes,
+                    path: hit.parent,
+                    needs_sudo: false,
+                });
+            }
+            r
+        });
+
+        if let Ok(g) = h_green.join() {
+            green = g;
+        }
+        if let Ok(y) = h_yellow.join() {
+            yellow = y;
+        }
+        if let Ok(r) = h_red.join() {
+            red = r;
+        }
+    });
+
+    green.extend(yellow);
+    green.extend(red);
+    green
 }
 
 impl StoragePanelState {
@@ -477,6 +631,40 @@ impl StoragePanelState {
                 self.disk_dirs = cached.clone();
                 self.scanning = false;
                 return Task::none();
+            }
+            // SWR: load disk cache immediately for 0ms perceived latency, then silently revalidate if stale
+            if let Some((ts, disk_cached)) = crate::fast_scanner::load_dir_cache(&dir) {
+                let mapped: Vec<DirUsage> = disk_cached
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, e)| DirUsage {
+                        name: e.name,
+                        path: e.path,
+                        bytes: e.bytes,
+                        color_idx: idx,
+                        is_dir: e.is_dir,
+                    })
+                    .collect();
+                self.disk_dirs = mapped.clone();
+                self.cache.insert(dir.clone(), mapped);
+                self.scanning = false;
+                let age = crate::fast_scanner::now_unix_secs().saturating_sub(ts);
+                if age < 120 {
+                    return Task::none();
+                }
+                // Stale (>2 min): revalidate silently in background without blanking UI
+                return Task::perform(
+                    async move {
+                        let dirs = tokio::task::spawn_blocking({
+                            let p = dir.clone();
+                            move || analyze_dir_children(&p)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        (dir, dirs)
+                    },
+                    |(dir, dirs)| StorageMsg::DirsLoaded(dir, dirs),
+                );
             }
         }
         self.disk_dirs.clear();
