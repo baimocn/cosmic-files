@@ -330,6 +330,33 @@ def check_github_apps():
 HEALTH_WARNINGS = []
 
 
+def detect_risky_ignorepkg():
+    """Detect if /etc/pacman.conf locks critical desktop/system packages (partial-upgrade risk)."""
+    risky_keys = {
+        "cosmic-comp",
+        "cosmic-session",
+        "cosmic-greeter",
+        "mesa",
+        "glibc",
+        "systemd",
+        "wayland",
+    }
+    found = []
+    conf = Path("/etc/pacman.conf")
+    if not conf.is_file():
+        return found
+    for line in conf.read_text(errors="ignore").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("IgnorePkg") and "=" in s:
+            pkgs = s.split("=", 1)[1].split()
+            for p in pkgs:
+                if p in risky_keys and p not in found:
+                    found.append(p)
+    return found
+
+
 def vercmp_newer(remote: str, local: str) -> bool:
     if not remote or not local or remote == local:
         return False
@@ -455,6 +482,11 @@ def check_flatpak():
 
 def collect_all_updates():
     HEALTH_WARNINGS.clear()
+    risky_locks = detect_risky_ignorepkg()
+    if risky_locks:
+        HEALTH_WARNINGS.append(
+            f"/etc/pacman.conf 锁定了核心组件（{', '.join(risky_locks)}），整机更新可能导致动态库断链"
+        )
     scan_dirs = []
     for base in [HOME / ".local/opt", HOME / "opt", Path("/opt")]:
         if base.is_dir():
